@@ -289,45 +289,6 @@ No other file, no build-system change, no new dependency.
    player, so the whole frame is always delivered — still registered to depth,
    still at the size the webcam gave it.
 
-## How to apply it to your fork
-
-```bash
-git clone https://github.com/komilsadeghi/xenia-kinect.git
-cd xenia-kinect
-git checkout edge-linux
-
-# option A — apply the patch
-git apply /path/to/0001-kinect-webcam-colour.patch
-
-# option B — just copy the file over
-cp /path/to/row/src/xenia/kernel/nui/pscam_device.cc src/xenia/kernel/nui/pscam_device.cc
-
-git diff --stat          # should show exactly 1 file changed
-git add src/xenia/kernel/nui/pscam_device.cc
-git commit -m "nui/pscam: fix webcam colour frames for Kinect titles
-
-Hand the title a real 640x480 YUV 4:2:2 (U Y0 V Y1, video range) frame
-instead of the webcam's 8-bit Bayer mosaic, which the NUI runtime rejected.
-Stop applying the title's gains, which are the camera's own auto-exposure
-and only darkened an already exposed webcam picture. Ignore the title's
-colour window, which delivers a 2x zoomed crop around the tracked face and
-made the in-game picture change size and lose the player's movement.
-
-Tested on Fedora 44 (KDE, Wayland) with xenia_edge and Kinect Adventures."
-git push origin edge-linux
-```
-
-Then open the PR from `komilsadeghi:edge-linux` into `dcwestra:edge-linux`
-(GitHub shows a "Compare & pull request" banner right after the push; see the
-main instructions for the URL).
-
-## Build (Linux)
-
-Same as the parent repo: `./xb slang` then configure and build `xenia-app`;
-the binary is `build/bin/Linux/Release/xenia_edge`. See `bild/` for the
-ready-made AppImage.
-
-
 
 ## Credits
 
