@@ -254,6 +254,81 @@ Linux needs clang. See [docs/building.md](docs/building.md) for dependencies.
 
 To make a release for [`install.sh`](tools/batocera/install.sh) instead, commit, build, and run `tools/batocera/package.sh`. It writes the archive, its checksum and `install-batocera.sh` into `build-batocera/release/`, to attach to a GitHub release.
 
+
+# Kinect webcam colour fix — patch for `dcwestra/xenia-edge`
+
+Fork: `komilsadeghi/xenia-kinect` (branch `edge-linux`)
+Parent: `dcwestra/xenia-edge` (branch `edge-linux`)
+Upstream: `xenia-project/xenia`
+
+Everything here is **one file**: `src/xenia/kernel/nui/pscam_device.cc`.
+No other file, no build-system change, no new dependency.
+
+## What the patch changes
+
+1. **Format of the colour frame handed to the title** (`BayerToYuv422`).
+   The title's NUI runtime only accepts a 640x480 colour buffer at 16 bits a
+   pixel — YUV 4:2:2, chroma first (`U Y0 V Y1`), in video range (16–235 luma,
+   16–240 chroma). The webcam stand-in was handing over an 8-bit Bayer mosaic
+   instead, which the runtime records and never displays. The mosaic is now
+   demosaiced (GB/RG) and converted to that YUV, BT.601.
+
+2. **The title's gains are no longer applied** (`ViewColorFrame`).
+   `settings.gains` is the console camera's own exposure control, raised until a
+   face looks bright enough. A webcam has already exposed and white-balanced
+   the picture, so applying the title's gains again just kept darkening every
+   frame the title judged too dim (they ran away to 32.0 32.0 32.0 in a test
+   session).
+
+3. **The title's colour window is ignored** (`const bool window = false;`).
+   A title's window means "hand me the quarter of the picture around the face
+   I found, at twice the size". Titles that show players the picture — Kinect
+   Adventures' photos and its in-game view — got that zoomed crop instead of the
+   room, and a crop centred on the detected face moves and zooms on its own, so
+   the picture size changed under the player. A webcam is already framed for the
+   player, so the whole frame is always delivered — still registered to depth,
+   still at the size the webcam gave it.
+
+## How to apply it to your fork
+
+```bash
+git clone https://github.com/komilsadeghi/xenia-kinect.git
+cd xenia-kinect
+git checkout edge-linux
+
+# option A — apply the patch
+git apply /path/to/0001-kinect-webcam-colour.patch
+
+# option B — just copy the file over
+cp /path/to/row/src/xenia/kernel/nui/pscam_device.cc src/xenia/kernel/nui/pscam_device.cc
+
+git diff --stat          # should show exactly 1 file changed
+git add src/xenia/kernel/nui/pscam_device.cc
+git commit -m "nui/pscam: fix webcam colour frames for Kinect titles
+
+Hand the title a real 640x480 YUV 4:2:2 (U Y0 V Y1, video range) frame
+instead of the webcam's 8-bit Bayer mosaic, which the NUI runtime rejected.
+Stop applying the title's gains, which are the camera's own auto-exposure
+and only darkened an already exposed webcam picture. Ignore the title's
+colour window, which delivers a 2x zoomed crop around the tracked face and
+made the in-game picture change size and lose the player's movement.
+
+Tested on Fedora 44 (KDE, Wayland) with xenia_edge and Kinect Adventures."
+git push origin edge-linux
+```
+
+Then open the PR from `komilsadeghi:edge-linux` into `dcwestra:edge-linux`
+(GitHub shows a "Compare & pull request" banner right after the push; see the
+main instructions for the URL).
+
+## Build (Linux)
+
+Same as the parent repo: `./xb slang` then configure and build `xenia-app`;
+the binary is `build/bin/Linux/Release/xenia_edge`. See `bild/` for the
+ready-made AppImage.
+
+
+
 ## Credits
 
 - [Xenia](https://github.com/xenia-project/xenia), [Xenia Canary](https://github.com/xenia-canary/xenia-canary) and [Xenia Edge](https://github.com/has207/xenia-edge), whose developers built the emulator this fork changes.
