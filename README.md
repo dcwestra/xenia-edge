@@ -254,6 +254,42 @@ Linux needs clang. See [docs/building.md](docs/building.md) for dependencies.
 
 To make a release for [`install.sh`](tools/batocera/install.sh) instead, commit, build, and run `tools/batocera/package.sh`. It writes the archive, its checksum and `install-batocera.sh` into `build-batocera/release/`, to attach to a GitHub release.
 
+
+# Kinect webcam colour fix — patch for `dcwestra/xenia-edge`
+
+Fork: `komilsadeghi/xenia-kinect` (branch `edge-linux`)
+Parent: `dcwestra/xenia-edge` (branch `edge-linux`)
+Upstream: `xenia-project/xenia`
+
+Everything here is **one file**: `src/xenia/kernel/nui/pscam_device.cc`.
+No other file, no build-system change, no new dependency.
+
+## What the patch changes
+
+1. **Format of the colour frame handed to the title** (`BayerToYuv422`).
+   The title's NUI runtime only accepts a 640x480 colour buffer at 16 bits a
+   pixel — YUV 4:2:2, chroma first (`U Y0 V Y1`), in video range (16–235 luma,
+   16–240 chroma). The webcam stand-in was handing over an 8-bit Bayer mosaic
+   instead, which the runtime records and never displays. The mosaic is now
+   demosaiced (GB/RG) and converted to that YUV, BT.601.
+
+2. **The title's gains are no longer applied** (`ViewColorFrame`).
+   `settings.gains` is the console camera's own exposure control, raised until a
+   face looks bright enough. A webcam has already exposed and white-balanced
+   the picture, so applying the title's gains again just kept darkening every
+   frame the title judged too dim (they ran away to 32.0 32.0 32.0 in a test
+   session).
+
+3. **The title's colour window is ignored** (`const bool window = false;`).
+   A title's window means "hand me the quarter of the picture around the face
+   I found, at twice the size". Titles that show players the picture — Kinect
+   Adventures' photos and its in-game view — got that zoomed crop instead of the
+   room, and a crop centred on the detected face moves and zooms on its own, so
+   the picture size changed under the player. A webcam is already framed for the
+   player, so the whole frame is always delivered — still registered to depth,
+   still at the size the webcam gave it.
+
+
 ## Credits
 
 - [Xenia](https://github.com/xenia-project/xenia), [Xenia Canary](https://github.com/xenia-canary/xenia-canary) and [Xenia Edge](https://github.com/has207/xenia-edge), whose developers built the emulator this fork changes.
