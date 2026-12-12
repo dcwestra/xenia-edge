@@ -1,33 +1,62 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
-# Batocera's emulatorlauncher, with the native Xenia Edge build added as the
-# "xenia-edge" emulator. The xbox360 system's command runs this instead of
-# /usr/bin/emulatorlauncher (see es_systems_xbox360.cfg), so every other
-# emulator still goes through Batocera's own generators, and xenia-edge gets
-# the same controller, hotkey, power mode and video mode handling. Batocera's
-# configgen lives in its read-only image, so this adds the generator from
-# /userdata instead of changing it.
+# Batocera's launcher, with this native Xenia Edge build as the "xenia-edge"
+# emulator. The xbox360 system's command runs this instead of Batocera's own
+# launcher (see es_systems_xbox360.cfg), so every other emulator still goes
+# through Batocera's own code, and xenia-edge gets the same controller, hotkey,
+# power mode and video mode handling. Batocera's launcher lives in its read-only
+# image, so this adds the emulator from /userdata instead of changing it.
+#
+# Batocera 44 replaced its launcher, configgen's emulatorlauncher, with
+# batocera_launch; this uses whichever the system has.
+import importlib.util
 import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from configgen import emulatorlauncher  # noqa: E402
-from configgen.generators import get_generator as batocera_get_generator  # noqa: E402
 
-from xeniaEdgeGenerator import XeniaEdgeGenerator  # noqa: E402
+def launch_batocera_launch():
+    # Batocera 44 and later. Batocera's own "xenia-edge" (its upstream build in
+    # /usr/bin) is an entry point of batocera_launch; this build takes its place.
+    from batocera_launch.emulator import Emulator
+
+    from xenia_edge_emulator import XeniaEdge
+
+    load_class = Emulator._load_class
+
+    def _load_class(emulator_name, /):
+        if emulator_name == 'xenia-edge':
+            return XeniaEdge
+        return load_class(emulator_name)
+
+    Emulator._load_class = staticmethod(_load_class)
+
+    from batocera_launch.cli.main import main
+
+    return main()
 
 
-def get_generator(emulator, core):
-    if emulator == 'xenia-edge':
-        return XeniaEdgeGenerator()
-    return batocera_get_generator(emulator, core)
+def launch_configgen():
+    # Batocera 43.
+    from configgen import emulatorlauncher
+    from configgen.generators import get_generator as batocera_get_generator
 
+    from xeniaEdgeGenerator import XeniaEdgeGenerator
 
-# emulatorlauncher imported get_generator by name, so replace its copy.
-emulatorlauncher.get_generator = get_generator
+    def get_generator(emulator, core):
+        if emulator == 'xenia-edge':
+            return XeniaEdgeGenerator()
+        return batocera_get_generator(emulator, core)
+
+    # emulatorlauncher imported get_generator by name, so replace its copy.
+    emulatorlauncher.get_generator = get_generator
+    return emulatorlauncher.launch()
+
 
 if __name__ == "__main__":
     sys.argv[0] = re.sub(r"(-script\.pyw|\.exe)?$", "", sys.argv[0])
-    sys.exit(emulatorlauncher.launch())
+    if importlib.util.find_spec('batocera_launch') is not None:
+        sys.exit(launch_batocera_launch())
+    sys.exit(launch_configgen())

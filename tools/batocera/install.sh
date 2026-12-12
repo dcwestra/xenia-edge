@@ -1,8 +1,9 @@
 #!/bin/sh
-# Installs Xenia Edge from the dcwestra/xenia-edge fork on a Batocera PC, as
-# an extra Xbox 360 emulator, "xenia-edge", next to Batocera's own Xenia and
-# Xenia Canary. Run it on the Batocera machine as root (log in over SSH as
-# root, or open a terminal on it):
+# Installs Xenia Edge from the dcwestra/xenia-edge fork on a Batocera 43 or 44
+# PC as the "xenia-edge" Xbox 360 emulator: an extra one next to Batocera 43's
+# Xenia and Xenia Canary, or in place of Batocera 44's own (upstream) Xenia
+# Edge build. Run it on the Batocera machine as root (log in over SSH as root,
+# or open a terminal on it):
 #
 #   curl -fsSL https://github.com/dcwestra/xenia-edge/releases/latest/download/install-batocera.sh | sh
 #
@@ -17,8 +18,9 @@
 #
 # Running it again updates to the latest release, keeping the binary it
 # replaces as xenia_edge.previous. Everything goes under /userdata, which
-# Batocera updates keep. Batocera's own Xenia builds aren't touched, and saves
-# are shared with them.
+# Batocera updates keep. Batocera's own Xenia builds aren't touched (removing
+# this brings Batocera 44's own xenia-edge back), and saves are shared with
+# them.
 set -eu
 
 REPO=${XENIA_EDGE_REPO:-dcwestra/xenia-edge}
@@ -34,7 +36,10 @@ SYSTEMS=$ES/es_systems_xbox360.cfg
 FEATURES=$ES/es_features_xenia-edge.cfg
 LAUNCHER=$D/emulatorlauncher-edge
 # The files this installs into $D; --uninstall removes only these.
-FILES="xenia_edge xenia_edge.previous emulatorlauncher-edge xeniaEdgeGenerator.py LICENSE VERSION"
+# The launcher's Python modules: xenia_edge_emulator.py for Batocera 44's
+# batocera-launch, xeniaEdgeGenerator.py for Batocera 43's configgen.
+MODULES="xeniaEdgeGenerator.py xenia_edge_emulator.py xenia_edge_options.py xenia_edge_menu.py"
+FILES="xenia_edge xenia_edge.previous emulatorlauncher-edge $MODULES es_features_xenia-edge.cfg LICENSE VERSION"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'xenia-edge installer: %s\n' "$*" >&2; exit 1; }
@@ -108,7 +113,7 @@ fi
 case ${bversion%%.*} in
   ''|*[!0-9]*) say "Warning: can't tell which Batocera this is ($bversion)" ;;
   4[3-9]|[5-9][0-9]) ;;
-  *) say "Warning: made for Batocera 43, and this is $bversion. Checking it works here." ;;
+  *) say "Warning: made for Batocera 43 and 44, and this is $bversion. Checking it works here." ;;
 esac
 
 TMP=$(mktemp -d /userdata/system/.xenia-edge-install.XXXXXX)
@@ -138,30 +143,40 @@ else
 fi
 tar -C "$TMP" -xJf "$TMP/$NAME.tar.xz" || die "couldn't unpack the archive"
 P=$TMP/$NAME
-for f in xenia_edge emulatorlauncher-edge xeniaEdgeGenerator.py es_features_xenia-edge.cfg; do
+for f in xenia_edge emulatorlauncher-edge $MODULES es_features_xenia-edge.cfg; do
   [ -f "$P/$f" ] || die "the archive has no $f"
 done
 sed -n '1,4p' "$P/VERSION" 2>/dev/null || true
 
 # Everything the emulator needs from the system has to be here: its
 # libraries, and every function it calls in them. Only GTK's Wayland
-# functions may be missing, as Batocera's GTK has no Wayland backend and
+# functions may be missing, as Batocera 43's GTK has no Wayland backend and
 # they're only called on Wayland.
 missing=$(ldd -r "$P/xenia_edge" 2>&1 | grep -E 'not found|undefined symbol' |
           grep -v 'undefined symbol: gdk_wayland_' || true)
 [ -z "$missing" ] || die "this Batocera ($bversion) lacks libraries xenia_edge needs:
 $missing"
-# The generator and launcher plug into Batocera's own launcher (configgen),
-# whose insides can change between Batocera versions.
-python3 -B - "$P" <<'EOF' || die "this Batocera ($bversion)'s launcher doesn't fit xenia-edge's generator"
+# The launcher plugs into Batocera's own (batocera_launch from Batocera 44,
+# configgen before), whose insides can change between Batocera versions.
+python3 -B - "$P" <<'EOF' || die "this Batocera ($bversion)'s launcher doesn't fit xenia-edge's"
+import importlib.util
 import sys
 sys.path.insert(0, sys.argv[1])
-from configgen import emulatorlauncher
-from configgen.generators import get_generator  # noqa: F401
-from xeniaEdgeGenerator import XeniaEdgeGenerator  # noqa: F401
-for name in ('launch', 'get_generator'):
-    if not hasattr(emulatorlauncher, name):
-        sys.exit(f'configgen.emulatorlauncher has no {name}')
+if importlib.util.find_spec('batocera_launch') is not None:
+    from batocera_launch.cli.main import main  # noqa: F401
+    from batocera_launch.emulator import Emulator
+    from xenia_edge_emulator import XeniaEdge
+    if not issubclass(XeniaEdge, Emulator):
+        sys.exit('xenia_edge_emulator.XeniaEdge is no batocera_launch Emulator')
+    if not callable(getattr(Emulator, '_load_class', None)):
+        sys.exit('batocera_launch.emulator.Emulator has no _load_class')
+else:
+    from configgen import emulatorlauncher
+    from configgen.generators import get_generator  # noqa: F401
+    from xeniaEdgeGenerator import XeniaEdgeGenerator  # noqa: F401
+    for name in ('launch', 'get_generator'):
+        if not hasattr(emulatorlauncher, name):
+            sys.exit(f'configgen.emulatorlauncher has no {name}')
 EOF
 
 # The xbox360 system, as this Batocera defines it, with xenia-edge added. A
@@ -183,7 +198,7 @@ if system is None:
 command = system.find('command')
 words = (command.text or '').split(None, 1)
 if len(words) != 2 or words[0].rsplit('/', 1)[-1] not in (
-        'emulatorlauncher', 'emulatorlauncher-edge'):
+        'batocera-launch', 'emulatorlauncher', 'emulatorlauncher-edge'):
     sys.exit(f'unexpected xbox360 command in {src}: {command.text}')
 command.text = f'{launcher} {words[1]}'
 emulators = system.find('emulators')
@@ -220,19 +235,23 @@ fi
 if [ -f "$D/xenia_edge" ]; then
   mv -f "$D/xenia_edge" "$D/xenia_edge.previous"
 fi
-for f in xenia_edge emulatorlauncher-edge xeniaEdgeGenerator.py LICENSE VERSION; do
+for f in xenia_edge emulatorlauncher-edge $MODULES es_features_xenia-edge.cfg LICENSE VERSION; do
   [ -f "$P/$f" ] && cp -f "$P/$f" "$D/$f"
 done
 chmod 755 "$D/xenia_edge" "$D/emulatorlauncher-edge"
 rm -rf "$D/__pycache__"
-cp -f "$P/es_features_xenia-edge.cfg" "$FEATURES"
+# The advanced game options, less those Batocera 44's own menu for xenia-edge
+# has (EmulationStation shows both together).
+python3 -B "$D/xenia_edge_menu.py" "$FEATURES" >/dev/null ||
+  die "couldn't write the advanced game options to $FEATURES"
 cp -f "$TMP/es_systems_xbox360.cfg" "$SYSTEMS"
 
 say ""
 say "Installed xenia-edge to $D."
-say "To play a game with it: in EmulationStation, hold A on the game, open"
-say "ADVANCED GAME OPTIONS and set EMULATOR to XENIA-EDGE. For every Xbox 360"
-say "game: MAIN MENU > GAME SETTINGS > PER SYSTEM ADVANCED CONFIGURATION >"
+say "On Batocera 44, xenia-edge is the Xbox 360 default, and now runs this build."
+say "Otherwise, to play a game with it: in EmulationStation, hold A on the game,"
+say "open ADVANCED GAME OPTIONS and set EMULATOR to XENIA-EDGE. For every Xbox"
+say "360 game: MAIN MENU > GAME SETTINGS > PER SYSTEM ADVANCED CONFIGURATION >"
 say "XBOX 360 > EMULATOR."
 say "For a Kinect game, also set KINECT to ENABLED in its advanced options (and"
 say "XBOX AVATARS to ENABLED for Kinect Sports and Kinect Adventures!)."

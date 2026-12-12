@@ -40,11 +40,12 @@ if [ "$(find "$ROOT/build/data_repos/game-patches/patches" -name '*.toml' \
   exit 1
 fi
 
-# Batocera 43 has glibc 2.40 and libstdc++ GLIBCXX_3.4.32.
+# Batocera 43 has glibc 2.40 and libstdc++ GLIBCXX_3.4.32; Batocera 44 has
+# glibc 2.43.
 max_glibc=$(objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -1)
 case "$max_glibc" in
   GLIBC_2.[0-9]|GLIBC_2.[0-3][0-9]|GLIBC_2.40) ;;
-  *) echo "$BIN needs $max_glibc, newer than Batocera's glibc 2.40" >&2; exit 1 ;;
+  *) echo "$BIN needs $max_glibc, newer than Batocera 43's glibc 2.40" >&2; exit 1 ;;
 esac
 if objdump -p "$BIN" | grep -qE 'NEEDED +libstdc\+\+'; then
   echo "$BIN links libstdc++ dynamically; build with XENIA_PORTABLE_LINUX" >&2
@@ -58,17 +59,21 @@ mkdir -p "$P" "$OUT"
 # Debug info is most of the binary's size; the unstripped one stays in the
 # build directory for symbolizing crash reports.
 objcopy --strip-debug "$BIN" "$P/xenia_edge"
-for f in emulatorlauncher-edge xeniaEdgeGenerator.py es_features_xenia-edge.cfg; do
+# The launcher and its modules, as install.sh's FILES lists them.
+MODULES="xeniaEdgeGenerator.py xenia_edge_emulator.py xenia_edge_options.py xenia_edge_menu.py"
+for f in emulatorlauncher-edge $MODULES es_features_xenia-edge.cfg; do
   git -C "$ROOT" show "HEAD:tools/batocera/$f" > "$P/$f"
 done
 git -C "$ROOT" show HEAD:LICENSE > "$P/LICENSE"
 chmod 755 "$P/xenia_edge" "$P/emulatorlauncher-edge"
-chmod 644 "$P/xeniaEdgeGenerator.py" "$P/es_features_xenia-edge.cfg" "$P/LICENSE"
+for f in $MODULES es_features_xenia-edge.cfg LICENSE; do
+  chmod 644 "$P/$f"
+done
 cat > "$P/VERSION" <<EOF
 Xenia Edge, the edge-linux fork (https://github.com/dcwestra/xenia-edge)
 branch $branch
 commit $head
-built $(date -u +%Y-%m-%d) for Batocera 43 (x86_64, glibc 2.40 or newer)
+built $(date -u +%Y-%m-%d) for Batocera 43 and 44 (x86_64, glibc 2.40 or newer)
 EOF
 
 tar -C "$STAGE" --owner=0 --group=0 --numeric-owner -cJf "$OUT/$NAME.tar.xz" "$NAME"
