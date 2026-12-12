@@ -42,7 +42,9 @@
 #include "xenia/ui/imgui_drawer.h"
 #include "xenia/ui/imgui_guest_notification.h"
 
+#include "xenia/kernel/xam/live_friends.h"
 #include "xenia/kernel/xam/ui/create_profile_ui.h"
+#include "xenia/kernel/xam/ui/friends_ui.h"
 #include "xenia/kernel/xam/ui/game_achievements_ui.h"
 #include "xenia/kernel/xam/ui/passcode_ui.h"
 #include "xenia/kernel/xam/ui/signin_ui.h"
@@ -1546,6 +1548,64 @@ dword_result_t XamShowNuiGamerCardUIForXUID_entry(dword_t tracking_id,
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamShowNuiGamerCardUIForXUID, kUI, kStub);
+
+// Guide pages of Live open for a user signed in to it, or any for
+// XUSER_INDEX_ANY, while no other system UI is up.
+static bool LiveGuideAvailable(uint32_t user_index) {
+  auto* xam = kernel_state()->xam_state();
+  bool live = false;
+  for (uint32_t i = 0; i < XUserMaxUserCount; ++i) {
+    if (user_index == XUserIndexAny || user_index == i) {
+      const auto* profile = xam->GetUserProfile(i);
+      live |= profile && profile->IsLiveEnabled();
+    }
+  }
+  return live && !xam->IsUIActive();
+}
+
+dword_result_t XamShowFriendsUI_entry(dword_t user_index) {
+  if (!LiveGuideAvailable(user_index)) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  kernel_state()->xam_state()->is_xam_dialog_present_.store(true);
+
+  auto* emulator = kernel_state()->emulator();
+  return xeXamDispatchDialogAsync<ui::FriendsUI>(
+      [&]() {
+        return new ui::FriendsUI(emulator->imgui_drawer(),
+                                 emulator->input_system(),
+                                 emulator->live_friends(), user_index);
+      },
+      [](ui::FriendsUI*) {});
+}
+DECLARE_XAM_EXPORT1(XamShowFriendsUI, kUserProfiles, kImplemented);
+
+dword_result_t XamShowGameInviteUI_entry(dword_t user_index,
+                                         lpqword_t recipients_ptr,
+                                         dword_t recipient_count,
+                                         lpu16string_t text_ptr) {
+  if (recipient_count > kFriendsLimit || (recipient_count && !recipients_ptr)) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  if (!LiveGuideAvailable(user_index)) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  kernel_state()->xam_state()->is_xam_dialog_present_.store(true);
+
+  const xe::be<uint64_t>* recipients = recipients_ptr;
+  std::vector<uint64_t> xuids(recipients, recipients + recipient_count);
+  std::u16string text = text_ptr ? text_ptr.value() : std::u16string();
+  auto* emulator = kernel_state()->emulator();
+  return xeXamDispatchDialogAsync<ui::GameInviteUI>(
+      [&]() {
+        return new ui::GameInviteUI(emulator->imgui_drawer(),
+                                    emulator->input_system(),
+                                    emulator->live_friends(), user_index,
+                                    std::move(xuids), std::move(text));
+      },
+      [](ui::GameInviteUI*) {});
+}
+DECLARE_XAM_EXPORT1(XamShowGameInviteUI, kUserProfiles, kImplemented);
 
 // Profiles are edited in the host UI, so the gamercard and profile editor only
 // open and close the system UI for the title.

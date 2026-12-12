@@ -1,0 +1,642 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xenia Edge Live sessions</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --card: #ffffff;
+    --text: #1b1f24;
+    --muted: #5b6573;
+    --line: #dfe3e8;
+    --accent: #107c10;
+    --warn: #b7791f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111418;
+      --card: #1a1f25;
+      --text: #e6e9ed;
+      --muted: #96a0ad;
+      --line: #2b323b;
+      --accent: #4cc24c;
+      --warn: #e0a84a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 880px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .lede { color: var(--muted); margin: 0 0 24px; }
+  .summary { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+  .stat {
+    flex: 1 1 140px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 16px;
+  }
+  .stat b { display: block; font-size: 26px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 13px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  th, td { padding: 10px 16px; text-align: left; border-bottom: 1px solid var(--line); }
+  tr:last-child td { border-bottom: none; }
+  th { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .id { color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .title { display: flex; align-items: center; gap: 12px; }
+  .cover {
+    flex: none;
+    width: 40px;
+    height: 56px;
+    border-radius: 4px;
+    object-fit: cover;
+    background: var(--line);
+  }
+  .muted { color: var(--muted); }
+  tr.expandable { cursor: pointer; }
+  tr.expandable:hover td { background: var(--bg); }
+  button.title {
+    border: none;
+    padding: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  button.title:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
+  .label { display: grid; }
+  .chevron {
+    flex: none;
+    width: 10px;
+    color: var(--muted);
+    font-size: 18px;
+    transition: transform 0.15s;
+  }
+  button[aria-expanded="true"] .chevron { transform: rotate(90deg); }
+  tr.expanded td { border-bottom: none; }
+  tr.detail > td { padding: 0 16px 14px 90px; }
+  table.inner {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    border-collapse: separate;
+    border-spacing: 0;
+  }
+  table.inner th, table.inner td { padding: 6px 10px; }
+  table.inner th { border-bottom: none; white-space: nowrap; }
+  table.inner th:first-child { padding-left: 11px; }
+  table.inner td { vertical-align: top; overflow-wrap: anywhere; }
+  tbody.host td { border: 0 solid var(--line); }
+  tbody.host tr:first-child td { border-top-width: 1px; }
+  tbody.host tr:last-child td { border-bottom-width: 1px; }
+  tbody.host td:first-child { border-left-width: 1px; }
+  tbody.host td:last-child { border-right-width: 1px; }
+  tbody.host tr:first-child td:first-child { border-top-left-radius: 8px; }
+  tbody.host tr:first-child td:last-child { border-top-right-radius: 8px; }
+  tbody.host tr:last-child td:first-child { border-bottom-left-radius: 8px; }
+  tbody.host tr:last-child td:last-child { border-bottom-right-radius: 8px; }
+  td.console { padding-bottom: 0; font-size: 12px; font-weight: 600; color: var(--muted); }
+  tbody.gap td { height: 8px; padding: 0; border: none; }
+  #list { overflow-x: auto; }
+  @media (max-width: 640px) {
+    tr.detail > td { padding-left: 16px; }
+    table.inner th, .chip { white-space: normal; }
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+  .chip {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0 8px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .chip span { color: var(--muted); }
+  .empty {
+    background: var(--card);
+    border: 1px dashed var(--line);
+    border-radius: 10px;
+    padding: 32px 16px;
+    text-align: center;
+    color: var(--muted);
+  }
+  footer { margin-top: 24px; color: var(--muted); font-size: 13px; }
+  .relays { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; }
+  .relay::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 6px;
+    background: var(--warn);
+  }
+  .relay.open::before { background: var(--accent); }
+  .relay.idle::before { background: none; box-shadow: inset 0 0 0 2px var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Live sessions</h1>
+  <p class="lede">Xenia Edge sessions hosted over the internet right now, read
+    from the Nostr relays they're listed on. Select a title to see its
+    sessions, with the version each host runs and the settings it chose.</p>
+  <div class="summary">
+    <div class="stat"><b id="titles">0</b><span>titles</span></div>
+    <div class="stat"><b id="sessions">0</b><span>sessions</span></div>
+    <div class="stat"><b id="players">0</b><span>players</span></div>
+  </div>
+  <div id="list"></div>
+  <footer>
+    <div id="status">Connecting to the relays…</div>
+    <div class="relays" id="relays"></div>
+  </footer>
+</main>
+<script>
+"use strict";
+
+// The relays Xenia Edge lists sessions on, its network_nostr_relays default.
+const RELAYS = [
+  "wss://nos.lol", "wss://nostr.mom", "wss://offchain.pub",
+  "wss://nostr.bitcoiner.social", "wss://relay.nostr.net", "wss://yabu.me",
+  "wss://relay.ditto.pub", "wss://relay.snort.social",
+];
+// The title names and cover art Xenia Edge's game library uses. x360db keeps
+// each game's art under its primary title ID.
+const TITLE_NAMES =
+    "https://raw.githubusercontent.com/xenia-manager/x360db/main/games.json";
+const COVER_ART = [
+  "https://xenia-manager.github.io/x360db/titles/{id}/artwork/boxart.jpg",
+  "https://raw.githubusercontent.com/xenia-manager/x360db/main/titles/{id}/artwork/boxart.jpg",
+];
+const LISTING_KIND = 35360;
+// Hosts publish their listings again every minute.
+const FRESH_SECONDS = 90;
+const AHEAD_SECONDS = 60;
+const MAX_SLOTS = 100;
+// How much of a host's version and settings a listing shows.
+const MAX_VERSION = 32;
+const MAX_WORD = 64;
+const MAX_ATTRIBUTES = 32;
+
+// The newest listing of each session, by its publisher and d tag.
+const listings = new Map();
+const sockets = new Map();
+let names = {};
+// Title ID to the primary one x360db files the game under.
+let primaries = {};
+// Kept across renders so the art isn't fetched again.
+const covers = new Map();
+// The titles whose sessions are shown.
+const expanded = new Set();
+// The date of the newest listing each relay sent of each session, which tells
+// the relays that take them from those that turn them away.
+const delivered = new Map();
+
+const now = () => Date.now() / 1000;
+
+function tag(event, name) {
+  return event.tags.find((t) => Array.isArray(t) && t[0] === name);
+}
+
+// |text| cut to |length| characters.
+function clip(text, length) {
+  const characters = Array.from(text);
+  return characters.length > length
+      ? characters.slice(0, length - 1).join("") + "…" : text;
+}
+
+// |relay| sent |event|.
+function received(event, relay) {
+  if (!event || event.kind !== LISTING_KIND || !Array.isArray(event.tags)) {
+    return;
+  }
+  const d = tag(event, "d");
+  const t = tag(event, "t");
+  if (!d || !t || !/^[0-9A-F]{8}$/.test(t[1]) ||
+      !Number.isInteger(event.created_at) ||
+      event.created_at > now() + AHEAD_SECONDS) {
+    return;
+  }
+  const key = event.pubkey + ":" + d[1];
+  let sent = delivered.get(relay);
+  if (!sent) {
+    sent = new Map();
+    delivered.set(relay, sent);
+  }
+  sent.set(key, Math.max(sent.get(key) || 0, event.created_at));
+  const kept = listings.get(key);
+  // NIP-01 keeps the newest, then the lowest id.
+  if (kept && (event.created_at < kept.created_at ||
+               (event.created_at === kept.created_at && event.id > kept.id))) {
+    return;
+  }
+  // Open public, open private, filled public, filled private.
+  let slots = null;
+  const s = tag(event, "slots");
+  if (s && s.length >= 5) {
+    const counts = s.slice(1, 5).map(Number);
+    if (counts.every((n) => Number.isInteger(n) && n >= 0 && n <= MAX_SLOTS)) {
+      slots = counts;
+    }
+  }
+  const version = tag(event, "version");
+  const published = Number(tag(event, "published_at")?.[1]);
+  listings.set(key, {
+    id: event.id,
+    created_at: event.created_at,
+    // A host signs its listings with one key while it runs.
+    host: event.pubkey,
+    title: t[1],
+    // A closed session's listing has no content.
+    open: event.content !== "" && slots !== null,
+    slots,
+    // Older hosts list neither.
+    version: typeof version?.[1] === "string"
+        ? clip(version[1].trim(), MAX_VERSION) : "",
+    attributes: event.tags
+        .filter((t) => Array.isArray(t) && t[0] === "attr" &&
+                       typeof t[1] === "string" && typeof t[2] === "string")
+        .slice(0, MAX_ATTRIBUTES)
+        .map((t) => [clip(t[1], MAX_WORD), clip(t[2], MAX_WORD)]),
+    // When the host first listed the session, which older hosts don't tell.
+    since: Number.isInteger(published) && published > 0 &&
+           published <= event.created_at ? published : null,
+  });
+  scheduleRender();
+}
+
+function connect(url, delay = 1000) {
+  const socket = new WebSocket(url);
+  sockets.set(url, socket);
+  socket.onopen = () => {
+    delay = 1000;
+    socket.send(JSON.stringify(["REQ", "sessions", {
+      kinds: [LISTING_KIND],
+      since: Math.floor(now()) - FRESH_SECONDS,
+    }]));
+    renderRelays();
+  };
+  socket.onmessage = (message) => {
+    let data;
+    try {
+      data = JSON.parse(message.data);
+    } catch {
+      return;
+    }
+    if (Array.isArray(data) && data[0] === "EVENT") {
+      received(data[2], url);
+    }
+  };
+  socket.onclose = () => {
+    delivered.delete(url);
+    renderRelays();
+    setTimeout(() => connect(url, Math.min(delay * 2, 60000)), delay);
+  };
+}
+
+let renderPending = false;
+function scheduleRender() {
+  if (!renderPending) {
+    renderPending = true;
+    requestAnimationFrame(() => {
+      renderPending = false;
+      render();
+    });
+  }
+}
+
+function cell(row, text, className) {
+  const td = row.insertCell();
+  td.textContent = text;
+  if (className) {
+    td.className = className;
+  }
+  return td;
+}
+
+// A table headed by |columns| of [text, className].
+function table(columns, className) {
+  const element = document.createElement("table");
+  if (className) {
+    element.className = className;
+  }
+  const head = element.createTHead().insertRow();
+  for (const [text, columnClass] of columns) {
+    const th = document.createElement("th");
+    th.textContent = text;
+    if (columnClass) {
+      th.className = columnClass;
+    }
+    head.append(th);
+  }
+  return element;
+}
+
+// How long it's been since |since|, to the minute.
+function duration(since) {
+  const minutes = Math.max(0, Math.floor((now() - since) / 60));
+  const hours = Math.floor(minutes / 60);
+  if (!hours) {
+    return `${minutes} min`;
+  }
+  return hours < 24 ? `${hours} h ${minutes % 60} min`
+                    : `${Math.floor(hours / 24)} d ${hours % 24} h`;
+}
+
+// The sessions of one title in a box for each console hosting them, newest
+// version first, with their settings.
+function sessionsTable(sessions) {
+  const players = (s) => s.slots[2] + s.slots[3];
+  const hosts = new Map();
+  for (const session of sessions) {
+    if (!hosts.has(session.host)) {
+      hosts.set(session.host, []);
+    }
+    hosts.get(session.host).push(session);
+  }
+  const consoles = [...hosts.values()].map((hosted) => {
+    // Oldest first, a party before the game it plays.
+    hosted.sort((a, b) => ((a.since ?? Infinity) - (b.since ?? Infinity)) || 0);
+    return {
+      sessions: hosted,
+      version: hosted[0].version,
+      players: Math.max(...hosted.map(players)),
+    };
+  });
+  consoles.sort((a, b) =>
+      (!a.version - !b.version) ||
+      b.version.localeCompare(a.version, undefined, { numeric: true }) ||
+      b.players - a.players);
+  const element = table([["Version"], ["Running", "num"], ["Players", "num"],
+                         ["Open slots", "num"], ["Settings"]], "inner");
+  consoles.forEach((hosting, index) => {
+    if (index) {
+      const gap = element.createTBody();
+      gap.className = "gap";
+      gap.insertRow().insertCell().colSpan = 5;
+    }
+    const body = element.createTBody();
+    body.className = "host";
+    const heading = body.insertRow().insertCell();
+    heading.colSpan = 5;
+    heading.className = "console";
+    heading.textContent = `Console ${index + 1} · ${hosting.players} ` +
+                          `player${hosting.players === 1 ? "" : "s"}`;
+    for (const session of hosting.sessions) {
+      addSession(body, session);
+    }
+  });
+  return element;
+}
+
+// A row of |session| in |body|.
+function addSession(body, session) {
+  const [openPublic, openPrivate, filledPublic, filledPrivate] = session.slots;
+  const tr = body.insertRow();
+  cell(tr, session.version || "Unknown", session.version ? "" : "muted");
+  cell(tr, session.since ? duration(session.since) : "Unknown",
+       session.since ? "num" : "num muted");
+  cell(tr, `${filledPublic + filledPrivate} / ` +
+           `${openPublic + openPrivate + filledPublic + filledPrivate}`,
+       "num");
+  cell(tr, openPublic, "num");
+  const settings = tr.insertCell();
+  if (!session.attributes.length) {
+    settings.textContent = "None listed";
+    settings.className = "muted";
+  }
+  const chips = document.createElement("div");
+  chips.className = "chips";
+  for (const [name, value] of session.attributes) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    const label = document.createElement("span");
+    label.textContent = name + " ";
+    chip.append(label, value);
+    chips.append(chip);
+  }
+  settings.append(chips);
+}
+
+// The title's cover art, falling back through COVER_ART, or a blank box.
+function cover(id) {
+  let img = covers.get(id);
+  if (!img) {
+    img = document.createElement("img");
+    img.className = "cover";
+    img.alt = "";
+    img.loading = "lazy";
+    covers.set(id, img);
+  }
+  const primary = primaries[id];
+  if (primary && !img.dataset.source) {
+    let source = 0;
+    img.dataset.source = String(source);
+    img.onerror = () => {
+      if (++source < COVER_ART.length) {
+        img.src = COVER_ART[source].replace("{id}", primary);
+      } else {
+        img.removeAttribute("src");
+        img.onerror = null;
+      }
+    };
+    img.src = COVER_ART[0].replace("{id}", primary);
+  }
+  return img;
+}
+
+function render() {
+  renderRelays();
+  const oldest = now() - FRESH_SECONDS;
+  const titles = new Map();
+  for (const [key, listing] of listings) {
+    if (listing.created_at < oldest) {
+      listings.delete(key);
+      continue;
+    }
+    if (!listing.open) {
+      continue;
+    }
+    const [openPublic, openPrivate, filledPublic, filledPrivate] =
+        listing.slots;
+    const entry = titles.get(listing.title) || {
+      id: listing.title, sessions: [], hosts: new Map(), open: 0,
+    };
+    entry.sessions.push(listing);
+    // A host's sessions of a title hold the same players, such as a party and
+    // the game it plays, so a host counts as many as its fullest session.
+    entry.hosts.set(listing.host,
+                    Math.max(entry.hosts.get(listing.host) || 0,
+                             filledPublic + filledPrivate));
+    entry.open += openPublic;
+    titles.set(listing.title, entry);
+  }
+  for (const entry of titles.values()) {
+    entry.players = [...entry.hosts.values()].reduce((sum, n) => sum + n, 0);
+  }
+  const rows = [...titles.values()].sort((a, b) =>
+      b.players - a.players || b.sessions.length - a.sessions.length ||
+      (names[a.id] || a.id).localeCompare(names[b.id] || b.id));
+
+  document.getElementById("titles").textContent = rows.length;
+  document.getElementById("sessions").textContent =
+      rows.reduce((sum, row) => sum + row.sessions.length, 0);
+  document.getElementById("players").textContent =
+      rows.reduce((sum, row) => sum + row.players, 0);
+
+  const list = document.getElementById("list");
+  // Rendering again keeps the title's button in focus.
+  const focused = list.contains(document.activeElement)
+      ? document.activeElement.dataset.id : undefined;
+  list.replaceChildren();
+  if (!rows.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No sessions right now.";
+    list.append(empty);
+    return;
+  }
+  const titleTable = table([["Title"], ["Sessions", "num"],
+                            ["Players", "num"], ["Open slots", "num"]]);
+  const body = titleTable.createTBody();
+  for (const row of rows) {
+    const tr = body.insertRow();
+    const shown = expanded.has(row.id);
+    tr.className = shown ? "expandable expanded" : "expandable";
+    // The whole row toggles, through its button for keyboards.
+    tr.onclick = () => {
+      if (!expanded.delete(row.id)) {
+        expanded.add(row.id);
+      }
+      render();
+    };
+    const title = tr.insertCell();
+    const label = document.createElement("span");
+    label.className = "label";
+    const name = document.createElement("span");
+    name.textContent = names[row.id] || "Unknown title";
+    const id = document.createElement("span");
+    id.className = "id";
+    id.textContent = row.id;
+    label.append(name, id);
+    const chevron = document.createElement("span");
+    chevron.className = "chevron";
+    chevron.setAttribute("aria-hidden", "true");
+    chevron.textContent = "›";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "title";
+    toggle.dataset.id = row.id;
+    toggle.setAttribute("aria-expanded", String(shown));
+    // Held down, Enter would toggle again with every repeat.
+    toggle.onkeydown = (event) => {
+      if (event.repeat) {
+        event.preventDefault();
+      }
+    };
+    toggle.append(chevron, cover(row.id), label);
+    title.append(toggle);
+    cell(tr, row.sessions.length, "num");
+    cell(tr, row.players, "num");
+    cell(tr, row.open, "num");
+    if (shown) {
+      const detail = body.insertRow();
+      detail.className = "detail";
+      detail.id = `sessions-${row.id}`;
+      toggle.setAttribute("aria-controls", detail.id);
+      const td = detail.insertCell();
+      td.colSpan = 4;
+      td.append(sessionsTable(row.sessions));
+    }
+  }
+  list.append(titleTable);
+  if (focused) {
+    list.querySelector(`button[data-id="${focused}"]`)
+        ?.focus({ preventScroll: true });
+  }
+}
+
+function renderRelays() {
+  const oldest = now() - FRESH_SECONDS;
+  let open = 0, holding = 0;
+  const relays = RELAYS.map((url) => {
+    const sent = delivered.get(url);
+    for (const [key, created_at] of sent || []) {
+      if (created_at < oldest) {
+        sent.delete(key);
+      }
+    }
+    const span = document.createElement("span");
+    span.textContent = url.replace("wss://", "");
+    span.className = "relay";
+    if (sockets.get(url)?.readyState !== WebSocket.OPEN) {
+      span.title = "Not connected";
+      return span;
+    }
+    ++open;
+    const count = sent?.size || 0;
+    if (count) {
+      ++holding;
+      span.className += " open";
+      span.title = `Sent ${count} current listing${count === 1 ? "" : "s"}`;
+    } else {
+      span.className += " open idle";
+      span.title = "Connected, but sent no current listings";
+    }
+    return span;
+  });
+  document.getElementById("status").textContent =
+      `Connected to ${open} of ${RELAYS.length} relays, ${holding} of them ` +
+      `with current listings. Updates as hosts list, refresh and close ` +
+      `their sessions.`;
+  document.getElementById("relays").replaceChildren(...relays);
+}
+
+fetch(TITLE_NAMES)
+    .then((response) => (response.ok ? response.json() : []))
+    .then((games) => {
+      for (const game of games) {
+        const title = (game.title || "").trim();
+        if (typeof game.id !== "string" || game.id.length !== 8) {
+          continue;
+        }
+        const primary = game.id.toUpperCase();
+        for (const id of [game.id, ...(game.alternative_id || [])]) {
+          if (typeof id === "string" && id.length === 8) {
+            if (title) {
+              names[id.toUpperCase()] ??= title;
+            }
+            primaries[id.toUpperCase()] ??= primary;
+          }
+        }
+      }
+      scheduleRender();
+    })
+    .catch(() => {});
+RELAYS.forEach((url) => connect(url));
+render();
+// Sessions go stale without a word.
+setInterval(scheduleRender, 5000);
+</script>
+</body>
+</html>

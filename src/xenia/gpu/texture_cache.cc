@@ -9,11 +9,14 @@
 
 #include "xenia/gpu/texture_cache.h"
 
+#include <algorithm>
+
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/xxhash.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/shared_memory.h"
 
@@ -25,6 +28,11 @@ DEFINE_bool(log_samplers, false,
 DEFINE_bool(log_texture_loads, false,
             "Log every texture upload with its guest key and the load "
             "shader the backend picked for it.",
+            "GPU.Debug");
+
+DEFINE_bool(log_texture_scaling_skips, false,
+            "Log each texture over resolution-scaled resolve data that is "
+            "loaded at 1x, with the reason.",
             "GPU.Debug");
 
 DEFINE_int32(
@@ -120,12 +128,10 @@ const TextureCache::LoadShaderInfo
 
 TextureCache::TextureCache(const RegisterFile& register_file,
                            SharedMemory& shared_memory,
-                           TraceWriter* trace_writer,
                            uint32_t draw_resolution_scale_x,
                            uint32_t draw_resolution_scale_y)
     : register_file_(register_file),
       shared_memory_(shared_memory),
-      trace_writer_(trace_writer),
       draw_resolution_scale_x_(draw_resolution_scale_x),
       draw_resolution_scale_y_(draw_resolution_scale_y),
       draw_resolution_scale_x_divisor_(draw_resolution_scale_x),
@@ -143,6 +149,12 @@ TextureCache::TextureCache(const RegisterFile& register_file,
     std::memset(scaled_resolve_pages_.get(), 0,
                 kScaledResolvePageDwordCount * sizeof(uint32_t));
     std::memset(scaled_resolve_pages_l2_, 0, sizeof(scaled_resolve_pages_l2_));
+    native_resolve_pages_ = std::unique_ptr<uint32_t[]>(
+        new uint32_t[kScaledResolvePageDwordCount]());
+    scaled_resolve_page_pixel_sizes_log2_ = std::unique_ptr<uint8_t[]>(
+        new uint8_t[SharedMemory::kBufferSize >> 12]());
+    scaled_resolve_page_sequences_ = std::unique_ptr<uint32_t[]>(
+        new uint32_t[SharedMemory::kBufferSize >> 12]());
     scaled_resolve_global_watch_handle_ = shared_memory.RegisterGlobalWatch(
         ScaledResolveGlobalWatchCallbackThunk, this);
   }
@@ -309,7 +321,8 @@ void TextureCache::BeginFrame() {
 
 void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
                                        uint32_t length_unscaled,
-                                       bool resolution_scaled) {
+                                       bool resolution_scaled,
+                                       uint32_t pixel_size_log2) {
   if (length_unscaled == 0) {
     return;
   }
@@ -322,6 +335,12 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
     uint32_t block_first = page_first >> 5;
     uint32_t block_last = page_last >> 5;
     auto global_lock = global_critical_region_.Acquire();
+    if (resolution_scaled) {
+      std::memset(scaled_resolve_page_pixel_sizes_log2_.get() + page_first,
+                  int(pixel_size_log2), page_last - page_first + 1);
+      std::fill_n(scaled_resolve_page_sequences_.get() + page_first,
+                  page_last - page_first + 1, ++scaled_resolve_sequence_);
+    }
     for (uint32_t i = block_first; i <= block_last; ++i) {
       uint32_t add_bits = UINT32_MAX;
       if (i == block_first) {
@@ -333,8 +352,10 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
       if (resolution_scaled) {
         scaled_resolve_pages_[i] |= add_bits;
         scaled_resolve_pages_l2_[i >> 6] |= UINT64_C(1) << (i & 63);
+        native_resolve_pages_[i] &= ~add_bits;
       } else {
         // Native resolve data is in shared memory.
+        native_resolve_pages_[i] |= add_bits;
         // Clear the same way the CPU write watch does.
         scaled_resolve_pages_[i] &= ~add_bits;
         if (!scaled_resolve_pages_[i]) {
@@ -473,6 +494,17 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
         bindings_changed |= index_bit;
       }
       bool load_unsigned_data = false, load_signed_data = false;
+      // The fetch constants are unchanged but the guest memory changed, which
+      // may have made it scaled resolve data or stopped it from being so,
+      // picking another texture.
+      auto find_outdated_texture = [&](Texture*& texture,
+                                       const TextureKey& key) {
+        Texture* found_texture = FindOrCreateTexture(key);
+        if (found_texture != texture) {
+          texture = found_texture;
+          bindings_changed |= index_bit;
+        }
+      };
       if (IsSignedVersionSeparateForFormat(binding.key)) {
         // Can reuse previously loaded unsigned/signed versions if the key is
         // the same and the texture was previously bound as unsigned/signed
@@ -485,8 +517,7 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
             binding.texture = FindOrCreateTexture(binding.key);
             load_unsigned_data = true;
           } else if (binding_was_outdated && binding.texture != nullptr) {
-            // Fetch constants unchanged but watched guest memory changed -
-            // force a data upload against the same Texture*.
+            find_outdated_texture(binding.texture, binding.key);
             load_unsigned_data = true;
           }
         } else {
@@ -500,6 +531,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
             load_signed_data = true;
           } else if (binding_was_outdated &&
                      binding.texture_signed != nullptr) {
+            TextureKey signed_key = binding.key;
+            signed_key.signed_separate = 1;
+            find_outdated_texture(binding.texture_signed, signed_key);
             load_signed_data = true;
           }
         } else {
@@ -512,6 +546,7 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
           binding.texture = FindOrCreateTexture(binding.key);
           load_unsigned_data = true;
         } else if (binding_was_outdated && binding.texture != nullptr) {
+          find_outdated_texture(binding.texture, binding.key);
           load_unsigned_data = true;
         }
         binding.texture_signed = nullptr;
@@ -530,42 +565,6 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   if (bindings_changed) {
     SCOPE_profile_cpu_i("gpu", "TextureCache::UpdateTextureBindings");
     UpdateTextureBindingsImpl(bindings_changed);
-  }
-
-  RecordUsedTexturesInTrace(used_texture_mask);
-}
-
-void TextureCache::RecordUsedTexturesInTrace(uint32_t used_texture_mask) {
-  SCOPE_profile_cpu_f("gpu");
-  if (!trace_writer_ || !trace_writer_->is_open()) {
-    return;
-  }
-  // Only ranges the shared memory actually uploads are recorded, so a texture
-  // still resident from an earlier frame would never reach the trace. The
-  // writer drops ranges it has already written.
-  uint32_t textures_remaining = used_texture_mask;
-  uint32_t index = 0;
-  while (xe::bit_scan_forward(textures_remaining, &index)) {
-    textures_remaining = xe::clear_lowest_bit(textures_remaining);
-    const TextureBinding& binding = texture_bindings_[index];
-    if (!binding.key.is_valid) {
-      continue;
-    }
-    const Texture* texture =
-        binding.texture ? binding.texture : binding.texture_signed;
-    if (!texture) {
-      continue;
-    }
-    if (binding.key.base_page) {
-      trace_writer_->WriteMemoryReadCached(
-          binding.key.base_page << 12,
-          xe::align(texture->GetGuestBaseSize(), UINT32_C(16)));
-    }
-    if (binding.key.mip_page) {
-      trace_writer_->WriteMemoryReadCached(
-          binding.key.mip_page << 12,
-          xe::align(texture->GetGuestMipsSize(), UINT32_C(16)));
-    }
   }
 }
 
@@ -720,6 +719,178 @@ TextureCache::Texture::~Texture() {
   texture_cache_.UpdateTexturesTotalHostMemoryUsage(0, host_memory_usage_);
 }
 
+bool TextureCache::Texture::IsContentComparable(
+    [[maybe_unused]] const global_unique_lock_type& global_lock,
+    bool is_mips) const {
+  assert_true(global_lock.owns_lock());
+  return !key_.scaled_resolve && content_[is_mips].loaded &&
+         !texture_cache_.shared_memory().IsRangeGpuWritten(
+             (is_mips ? key_.mip_page : key_.base_page) << 12,
+             is_mips ? GetGuestMipsSize() : GetGuestBaseSize());
+}
+
+bool TextureCache::Texture::PrepareContentLoad(bool is_mips, bool comparable) {
+  ContentState& content = content_[is_mips];
+  content.is_hash_pending = false;
+  uint32_t address = (is_mips ? key_.mip_page : key_.base_page) << 12;
+  uint32_t size = is_mips ? GetGuestMipsSize() : GetGuestBaseSize();
+  SharedMemory& shared_memory = texture_cache_.shared_memory();
+  if (!comparable) {
+    content.is_hash_valid = false;
+    return true;
+  }
+  // What the GPU has written isn't in the guest memory to compare.
+  if (shared_memory.WasRangeWrittenByGpuSince(content.gpu_write_count, address,
+                                              size) ||
+      (texture_cache_.IsDrawResolutionScaled() &&
+       texture_cache_.IsRangeScaledResolved(address, size))) {
+    content.is_hash_valid = false;
+    return true;
+  }
+  if (!content.are_runs_built) {
+    GetContentRuns(is_mips, content.runs);
+    content.are_runs_built = true;
+  }
+  if (content.runs.empty()) {
+    content.is_hash_valid = false;
+    return true;
+  }
+  const uint8_t* data =
+      shared_memory.memory().TranslatePhysical<const uint8_t*>(address);
+  uint64_t hash = 0;
+  for (const std::pair<uint32_t, uint32_t>& run : content.runs) {
+    hash = XXH3_64bits_withSeed(data + run.first, run.second, hash);
+  }
+  if (content.is_hash_valid && content.hash == hash) {
+    return false;
+  }
+  content.is_hash_valid = false;
+  // The load reads the copy of the pages made before the hashing. The hash is
+  // of that copy only if nothing has been written since, which the range still
+  // being valid tells.
+  auto global_lock = texture_cache_.global_critical_region_.Acquire();
+  if (shared_memory.IsRangeValid(address, xe::align(size, UINT32_C(16)))) {
+    content.hash_pending = hash;
+    content.is_hash_pending = true;
+  }
+  return true;
+}
+
+void TextureCache::Texture::GetContentRuns(bool is_mips,
+                                           ContentRuns& runs_out) const {
+  runs_out.clear();
+  bool is_3d = key_.dimension == xenos::DataDimension::k3D;
+  if (key_.tiled && (is_3d || force_load_3d_tiling_)) {
+    return;
+  }
+  // The blocks the load shaders read, at the same addresses.
+  const FormatInfo* format_info = FormatInfo::Get(key_.format);
+  uint32_t bytes_per_block = format_info->bytes_per_block();
+  uint32_t bytes_per_block_log2 = xe::log2_floor(bytes_per_block);
+  uint32_t depth_or_array_size = key_.GetDepthOrArraySize();
+  uint32_t depth = is_3d ? depth_or_array_size : 1;
+  uint32_t array_size = is_3d ? 1 : depth_or_array_size;
+  uint32_t level_packed = guest_layout_.packed_level;
+  uint32_t level_first = is_mips ? std::min(UINT32_C(1), level_packed) : 0;
+  uint32_t level_last =
+      is_mips ? std::min(uint32_t(key_.mip_max_level), level_packed) : 0;
+  uint32_t size = is_mips ? GetGuestMipsSize() : GetGuestBaseSize();
+  auto add_run = [&](uint32_t offset, uint32_t length) {
+    if (offset < size) {
+      runs_out.emplace_back(offset, std::min(length, size - offset));
+    }
+  };
+  // Tiles not all within a level are gathered block by block. The texels are
+  // not compared if that makes too many runs.
+  constexpr size_t kMaxRunsToMerge = size_t(1) << 16;
+  for (uint32_t level = level_first; level <= level_last; ++level) {
+    const texture_util::TextureGuestLayout::Level& level_layout =
+        is_mips ? guest_layout_.mips[level] : guest_layout_.base;
+    uint32_t width_blocks, height_blocks, level_depth;
+    if (level == level_packed) {
+      // The whole packed mip tail.
+      width_blocks = level_layout.x_extent_blocks;
+      height_blocks = level_layout.y_extent_blocks;
+      level_depth = level_layout.z_extent;
+    } else {
+      width_blocks = (std::max(key_.GetWidth() >> level, UINT32_C(1)) +
+                      (format_info->block_width - 1)) /
+                     format_info->block_width;
+      height_blocks = (std::max(key_.GetHeight() >> level, UINT32_C(1)) +
+                       (format_info->block_height - 1)) /
+                      format_info->block_height;
+      level_depth = std::max(depth >> level, UINT32_C(1));
+    }
+    uint32_t pitch_blocks =
+        level_layout.row_pitch_bytes >> bytes_per_block_log2;
+    uint32_t slice_offset =
+        is_mips ? guest_layout_.mip_offsets_bytes[level] : 0;
+    for (uint32_t slice = 0; slice < array_size; ++slice) {
+      if (!key_.tiled) {
+        for (uint32_t z = 0; z < level_depth; ++z) {
+          for (uint32_t y = 0; y < height_blocks; ++y) {
+            add_run(slice_offset +
+                        (((y + level_layout.z_slice_stride_block_rows * z) *
+                          pitch_blocks)
+                         << bytes_per_block_log2),
+                    width_blocks << bytes_per_block_log2);
+          }
+          if (runs_out.size() > kMaxRunsToMerge) {
+            runs_out = ContentRuns();
+            return;
+          }
+        }
+      } else {
+        uint32_t pitch_tiles =
+            xe::align(pitch_blocks, xenos::kTextureTileWidthHeight) >> 5;
+        for (uint32_t tile_y = 0; tile_y < height_blocks; tile_y += 32) {
+          for (uint32_t tile_x = 0; tile_x < width_blocks; tile_x += 32) {
+            // A whole 32x32 tile of blocks of at least 4 bytes is contiguous.
+            if (bytes_per_block_log2 >= 2 && tile_x + 32 <= width_blocks &&
+                tile_y + 32 <= height_blocks) {
+              add_run(
+                  slice_offset + (((tile_x >> 5) + (tile_y >> 5) * pitch_tiles)
+                                  << (bytes_per_block_log2 + 10)),
+                  UINT32_C(1024) << bytes_per_block_log2);
+              continue;
+            }
+            uint32_t tile_right = std::min(tile_x + 32, width_blocks);
+            uint32_t tile_bottom = std::min(tile_y + 32, height_blocks);
+            for (uint32_t y = tile_y; y < tile_bottom; ++y) {
+              for (uint32_t x = tile_x; x < tile_right; ++x) {
+                add_run(slice_offset + uint32_t(texture_util::GetTiledOffset2D(
+                                           int32_t(x), int32_t(y), pitch_blocks,
+                                           bytes_per_block_log2)),
+                        bytes_per_block);
+              }
+            }
+          }
+          if (runs_out.size() > kMaxRunsToMerge) {
+            runs_out = ContentRuns();
+            return;
+          }
+        }
+      }
+      slice_offset += level_layout.array_slice_stride_bytes;
+    }
+  }
+  std::sort(runs_out.begin(), runs_out.end());
+  size_t run_count = 0;
+  for (const std::pair<uint32_t, uint32_t>& run : runs_out) {
+    if (run_count) {
+      std::pair<uint32_t, uint32_t>& run_last = runs_out[run_count - 1];
+      if (run_last.first + run_last.second >= run.first) {
+        run_last.second =
+            std::max(run_last.second, run.first + run.second - run_last.first);
+        continue;
+      }
+    }
+    runs_out[run_count++] = run;
+  }
+  runs_out.resize(run_count);
+  runs_out.shrink_to_fit();
+}
+
 bool TextureCache::Texture::MakeUpToDateAndWatch(
     const global_unique_lock_type& global_lock) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
@@ -729,12 +900,31 @@ bool TextureCache::Texture::MakeUpToDateAndWatch(
   if (watch_base &&
       !shared_memory.IsRangeValid(
           key().base_page << 12, xe::align(GetGuestBaseSize(), UINT32_C(16)))) {
+    content_[0].is_hash_pending = false;
+    content_[1].is_hash_pending = false;
     return false;
   }
   if (watch_mips &&
       !shared_memory.IsRangeValid(
           key().mip_page << 12, xe::align(GetGuestMipsSize(), UINT32_C(16)))) {
+    content_[0].is_hash_pending = false;
+    content_[1].is_hash_pending = false;
     return false;
+  }
+
+  // A pending hash is of the texels the load read.
+  for (uint32_t i = 0; i < 2; ++i) {
+    if (!(i ? watch_mips : watch_base)) {
+      continue;
+    }
+    ContentState& content = content_[i];
+    content.loaded = true;
+    content.gpu_write_count = shared_memory.gpu_write_count();
+    if (content.is_hash_pending) {
+      content.hash = content.hash_pending;
+      content.is_hash_valid = true;
+      content.is_hash_pending = false;
+    }
   }
 
   if (watch_base) {
@@ -815,20 +1005,96 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   SCOPE_profile_cpu_f("gpu");
   // Check if the texture is a scaled resolve texture.
+  enum class ScalingSkip {
+    kNone,
+    kFormat,
+    kNativeResolve,
+    k3D,
+    kStackedTable,
+    kPixelSize,
+  };
+  ScalingSkip scaling_skip = ScalingSkip::kNone;
+  uint32_t newest_pixel_size_log2 = UINT32_MAX;
+  bool scaled_resolve_supported = IsScaledResolveSupportedForFormat(key);
   if (IsDrawResolutionScaled() && key.tiled &&
-      IsScaledResolveSupportedForFormat(key)) {
+      (scaled_resolve_supported || cvars::log_texture_scaling_skips)) {
     texture_util::TextureGuestLayout scaled_resolve_guest_layout =
         key.GetGuestLayout();
-    if ((scaled_resolve_guest_layout.base.level_data_extent_bytes &&
-         IsRangeScaledResolved(
-             key.base_page << 12,
-             scaled_resolve_guest_layout.base.level_data_extent_bytes)) ||
-        (scaled_resolve_guest_layout.mips_total_extent_bytes &&
-         IsRangeScaledResolved(
-             key.mip_page << 12,
-             scaled_resolve_guest_layout.mips_total_extent_bytes))) {
-      key.scaled_resolve = 1;
+    uint32_t base_length =
+        scaled_resolve_guest_layout.base.level_data_extent_bytes;
+    uint32_t mips_length = scaled_resolve_guest_layout.mips_total_extent_bytes;
+    if ((base_length &&
+         IsRangeScaledResolved(key.base_page << 12, base_length)) ||
+        (mips_length &&
+         IsRangeScaledResolved(key.mip_page << 12, mips_length))) {
+      uint32_t bytes_per_block = FormatInfo::Get(key.format)->bytes_per_block();
+      // Pages left from older resolves, such as past the end of a narrower
+      // one, hold stale data, so the newest resolve decides.
+      uint32_t newest_sequence = 0;
+      FindNewestScaledResolve(key.base_page << 12, base_length, newest_sequence,
+                              newest_pixel_size_log2);
+      FindNewestScaledResolve(key.mip_page << 12, mips_length, newest_sequence,
+                              newest_pixel_size_log2);
+      if (!scaled_resolve_supported) {
+        scaling_skip = ScalingSkip::kFormat;
+      } else if (!CanLoadScaledResolvesAt1x()) {
+        key.scaled_resolve = 1;
+      } else {
+        if (key.dimension == xenos::DataDimension::k3D ||
+            (key.dimension == xenos::DataDimension::k2DOrStacked &&
+             key.GetDepthOrArraySize() > 1)) {
+          ScaledResolveVolume& volume =
+              scaled_resolve_volumes_[key.base_page << 12];
+          volume.width = std::max(volume.width, key.GetWidth());
+          volume.height = std::max(volume.height, key.GetHeight());
+          if (scaled_resolve_volumes_.size() > kMaxScaledResolveVolumes) {
+            scaled_resolve_volumes_.clear();
+          }
+        }
+        if (IsRangeNativeResolved(key.base_page << 12, base_length) ||
+            IsRangeNativeResolved(key.mip_page << 12, mips_length)) {
+          // Resolves at native resolution write only shared memory, so the
+          // scaled data lacks their part, as in a mip chain built from
+          // surfaces of both resolution classes.
+          scaling_skip = ScalingSkip::kNativeResolve;
+        } else if (key.dimension == xenos::DataDimension::k3D) {
+          scaling_skip = ScalingSkip::k3D;
+        } else if (key.dimension == xenos::DataDimension::k2DOrStacked &&
+                   key.GetDepthOrArraySize() > 1 &&
+                   AreScaledResolvePagesFromOneResolve(
+                       key.base_page << 12,
+                       (key.base_page << 12) + scaled_resolve_guest_layout.base
+                                                   .array_slice_stride_bytes)) {
+          // Slices written by one resolve are a table built in slices.
+          scaling_skip = ScalingSkip::kStackedTable;
+        } else if ((UINT32_C(1) << newest_pixel_size_log2) != bytes_per_block) {
+          scaling_skip = ScalingSkip::kPixelSize;
+        } else {
+          key.scaled_resolve = 1;
+        }
+      }
     }
+  }
+  if (scaling_skip != ScalingSkip::kNone && cvars::log_texture_scaling_skips &&
+      logged_scaling_skips_.insert(key).second) {
+    const char* reason = "the newest resolve under it has another pixel size";
+    if (scaling_skip == ScalingSkip::kFormat) {
+      reason = "its format can't be loaded scaled";
+    } else if (scaling_skip == ScalingSkip::kNativeResolve) {
+      reason = "part of it was resolved at native resolution";
+    } else if (scaling_skip == ScalingSkip::k3D) {
+      reason = "it's 3D";
+    } else if (scaling_skip == ScalingSkip::kStackedTable) {
+      reason = "one resolve wrote its first two slices";
+    }
+    XELOGI(
+        "log_texture_scaling_skips: {}x{}x{} {} {} texture at 0x{:08X} with "
+        "{}-byte elements loaded at 1x over scaled resolve data with {}-byte "
+        "newest pixels, as {}",
+        key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
+        key.GetLogDimensionName(), FormatInfo::GetName(key.format),
+        key.base_page << 12, FormatInfo::Get(key.format)->bytes_per_block(),
+        UINT32_C(1) << newest_pixel_size_log2, reason);
   }
 
   uint32_t host_width = key.GetWidth();
@@ -965,6 +1231,8 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
 
   uint64_t index_base_outdated = 0;
   uint64_t index_mips_outdated = 0;
+  uint64_t index_base_comparable = 0;
+  uint64_t index_mips_comparable = 0;
   uint32_t nkept = 0;
   {
     SCOPE_profile_cpu_i("gpu", "TextureCache::OutdatedScanUnderLock");
@@ -977,6 +1245,14 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
 
       index_base_outdated |= static_cast<uint64_t>(base_outdated) << i;
       index_mips_outdated |= static_cast<uint64_t>(mips_outdated) << i;
+      index_base_comparable |=
+          static_cast<uint64_t>(
+              base_outdated && current->IsContentComparable(global_lock, false))
+          << i;
+      index_mips_comparable |=
+          static_cast<uint64_t>(mips_outdated &&
+                                current->IsContentComparable(global_lock, true))
+          << i;
       if (!base_outdated && !mips_outdated) {
         textures[i] = nullptr;
 
@@ -1045,10 +1321,15 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
       }
     }
 
-    // Actually load the texture data.
-    if (!LoadTextureDataFromResidentMemoryImpl(
-            texture, (index_base_outdated & (1ULL << i)) != 0,
-            (index_mips_outdated & (1ULL << i)) != 0)) {
+    // Actually load the texture data that has changed.
+    bool load_base = (index_base_outdated & (1ULL << i)) != 0 &&
+                     texture.PrepareContentLoad(
+                         false, (index_base_comparable & (1ULL << i)) != 0);
+    bool load_mips = (index_mips_outdated & (1ULL << i)) != 0 &&
+                     texture.PrepareContentLoad(
+                         true, (index_mips_comparable & (1ULL << i)) != 0);
+    if ((load_base || load_mips) &&
+        !LoadTextureDataFromResidentMemoryImpl(texture, load_base, load_mips)) {
       continue;
     }
 
@@ -1086,10 +1367,15 @@ bool TextureCache::LoadTextureData(Texture& texture) {
 
   // Check what needs to be uploaded.
   bool base_outdated, mips_outdated;
+  bool base_comparable, mips_comparable;
   {
     auto global_lock = global_critical_region_.Acquire();
     base_outdated = texture.base_outdated(global_lock);
     mips_outdated = texture.mips_outdated(global_lock);
+    base_comparable =
+        base_outdated && texture.IsContentComparable(global_lock, false);
+    mips_comparable =
+        mips_outdated && texture.IsContentComparable(global_lock, true);
   }
   if (!base_outdated && !mips_outdated) {
     return true;
@@ -1140,9 +1426,13 @@ bool TextureCache::LoadTextureData(Texture& texture) {
     }
   }
 
-  // Actually load the texture data.
-  if (!LoadTextureDataFromResidentMemoryImpl(texture, base_outdated,
-                                             mips_outdated)) {
+  // Actually load the texture data that has changed.
+  bool load_base =
+      base_outdated && texture.PrepareContentLoad(false, base_comparable);
+  bool load_mips =
+      mips_outdated && texture.PrepareContentLoad(true, mips_comparable);
+  if ((load_base || load_mips) &&
+      !LoadTextureDataFromResidentMemoryImpl(texture, load_base, load_mips)) {
     return false;
   }
 
@@ -1302,8 +1592,10 @@ void TextureCache::UpdateTexturesTotalHostMemoryUsage(uint64_t add,
                              20));
 }
 
-bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled,
-                                         uint32_t length_unscaled) {
+template <typename PageFunction>
+bool TextureCache::ForEachScaledResolvePage(uint32_t start_unscaled,
+                                            uint32_t length_unscaled,
+                                            PageFunction&& page_function) {
   if (!IsDrawResolutionScaled()) {
     return false;
   }
@@ -1338,19 +1630,161 @@ bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled,
     while (xe::bit_scan_forward(l2_block, &block_relative_index)) {
       l2_block &= ~(UINT64_C(1) << block_relative_index);
       uint32_t block_index = (i << 6) + block_relative_index;
-      uint32_t check_bits = UINT32_MAX;
+      uint32_t block = scaled_resolve_pages_[block_index];
       if (block_index == block_first) {
-        check_bits &= ~((UINT32_C(1) << (page_first & 31)) - 1);
+        block &= ~((UINT32_C(1) << (page_first & 31)) - 1);
       }
       if (block_index == block_last && (page_last & 31) != 31) {
-        check_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
+        block &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
       }
-      if (scaled_resolve_pages_[block_index] & check_bits) {
-        return true;
+      uint32_t page_relative_index;
+      while (xe::bit_scan_forward(block, &page_relative_index)) {
+        block &= ~(UINT32_C(1) << page_relative_index);
+        if (!page_function((block_index << 5) + page_relative_index)) {
+          return true;
+        }
       }
     }
   }
   return false;
+}
+
+bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled,
+                                         uint32_t length_unscaled) {
+  return ForEachScaledResolvePage(start_unscaled, length_unscaled,
+                                  [](uint32_t) { return false; });
+}
+
+bool TextureCache::IsRangeNativeResolved(uint32_t start_unscaled,
+                                         uint32_t length_unscaled) {
+  if (!IsDrawResolutionScaled()) {
+    return false;
+  }
+  start_unscaled = std::min(start_unscaled, SharedMemory::kBufferSize);
+  length_unscaled =
+      std::min(length_unscaled, SharedMemory::kBufferSize - start_unscaled);
+  if (!length_unscaled) {
+    return false;
+  }
+  uint32_t page_first = start_unscaled >> 12;
+  uint32_t page_last = (start_unscaled + length_unscaled - 1) >> 12;
+  uint32_t block_first = page_first >> 5;
+  uint32_t block_last = page_last >> 5;
+  auto global_lock = global_critical_region_.Acquire();
+  for (uint32_t i = block_first; i <= block_last; ++i) {
+    uint32_t block = native_resolve_pages_[i];
+    if (i == block_first) {
+      block &= ~((UINT32_C(1) << (page_first & 31)) - 1);
+    }
+    if (i == block_last && (page_last & 31) != 31) {
+      block &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
+    }
+    if (block) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void TextureCache::GetScaledResolveRuns(
+    uint32_t start_unscaled, uint32_t length_unscaled,
+    std::vector<ScaledResolveRun>& runs_out) {
+  runs_out.clear();
+  ForEachScaledResolvePage(start_unscaled, length_unscaled, [&](uint32_t page) {
+    uint32_t pixel_size_log2 = scaled_resolve_page_pixel_sizes_log2_[page];
+    if (!runs_out.empty()) {
+      ScaledResolveRun& run = runs_out.back();
+      if (run.start_unscaled + run.length_unscaled == page << 12 &&
+          run.pixel_size_log2 == pixel_size_log2) {
+        run.length_unscaled += 4096;
+        return true;
+      }
+    }
+    runs_out.push_back({page << 12, 4096, pixel_size_log2});
+    return true;
+  });
+}
+
+const TextureCache::TextureKey* TextureCache::GetActiveScaledResolveTextureKey(
+    uint32_t fetch_constant_index) const {
+  const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);
+  if (!binding) {
+    return nullptr;
+  }
+  const Texture* texture =
+      binding->texture ? binding->texture : binding->texture_signed;
+  if (!texture || !texture->key().scaled_resolve) {
+    return nullptr;
+  }
+  return &texture->key();
+}
+
+bool TextureCache::IsActiveScaledColorTextureLargerThan(
+    uint32_t fetch_constant_mask, uint32_t width, uint32_t height) const {
+  uint32_t fetch_constant_index;
+  while (xe::bit_scan_forward(fetch_constant_mask, &fetch_constant_index)) {
+    fetch_constant_mask = xe::clear_lowest_bit(fetch_constant_mask);
+    const TextureKey* key =
+        GetActiveScaledResolveTextureKey(fetch_constant_index);
+    // Depth, read by half-resolution effects like soft particles, stays out.
+    if (!key || key->format == xenos::TextureFormat::k_24_8 ||
+        key->format == xenos::TextureFormat::k_24_8_FLOAT) {
+      continue;
+    }
+    if (key->GetWidth() * 2 >= width * 3 &&
+        key->GetHeight() * 2 >= height * 3) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint32_t TextureCache::GetActiveScaledTexturesSized(
+    uint32_t fetch_constant_mask, uint32_t width, uint32_t height) const {
+  uint32_t textures_sized = 0;
+  uint32_t fetch_constant_index;
+  while (xe::bit_scan_forward(fetch_constant_mask, &fetch_constant_index)) {
+    fetch_constant_mask = xe::clear_lowest_bit(fetch_constant_mask);
+    const TextureKey* key =
+        GetActiveScaledResolveTextureKey(fetch_constant_index);
+    if (key && key->dimension == xenos::DataDimension::k2DOrStacked &&
+        key->GetDepthOrArraySize() == 1 && key->GetWidth() == width &&
+        key->GetHeight() == height) {
+      textures_sized |= UINT32_C(1) << fetch_constant_index;
+    }
+  }
+  return textures_sized;
+}
+
+bool TextureCache::AreScaledResolvePagesFromOneResolve(uint32_t address_a,
+                                                       uint32_t address_b) {
+  if (!IsDrawResolutionScaled() || address_a >= SharedMemory::kBufferSize ||
+      address_b >= SharedMemory::kBufferSize) {
+    return false;
+  }
+  uint32_t page_a = address_a >> 12;
+  uint32_t page_b = address_b >> 12;
+  auto global_lock = global_critical_region_.Acquire();
+  return ((scaled_resolve_pages_[page_a >> 5] >> (page_a & 31)) & 1) &&
+         ((scaled_resolve_pages_[page_b >> 5] >> (page_b & 31)) & 1) &&
+         scaled_resolve_page_sequences_[page_a] ==
+             scaled_resolve_page_sequences_[page_b];
+}
+
+void TextureCache::FindNewestScaledResolve(uint32_t start_unscaled,
+                                           uint32_t length_unscaled,
+                                           uint32_t& sequence,
+                                           uint32_t& pixel_size_log2) {
+  ForEachScaledResolvePage(start_unscaled, length_unscaled, [&](uint32_t page) {
+    // Compared as a difference to survive the sequence number wrapping.
+    uint32_t page_sequence = scaled_resolve_page_sequences_[page];
+    if (pixel_size_log2 == UINT32_MAX ||
+        int32_t(page_sequence - sequence) > 0) {
+      sequence = page_sequence;
+      pixel_size_log2 = scaled_resolve_page_pixel_sizes_log2_[page];
+    }
+    return true;
+  });
 }
 
 void TextureCache::ScaledResolveGlobalWatchCallbackThunk(
@@ -1373,6 +1807,7 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
   // invalidated by their shared memory watches.
   uint32_t page_first = address_first >> 12;
   uint32_t page_last = address_last >> 12;
+  UnmarkNativeResolvePages(page_first, page_last);
   if (!UnmarkScaledResolvePages(page_first, page_last)) {
     return;
   }
@@ -1431,6 +1866,22 @@ bool TextureCache::UnmarkScaledResolvePages(uint32_t resolve_page_first,
     }
   }
   return unmarked;
+}
+
+void TextureCache::UnmarkNativeResolvePages(uint32_t page_first,
+                                            uint32_t page_last) {
+  uint32_t block_first = page_first >> 5;
+  uint32_t block_last = page_last >> 5;
+  for (uint32_t i = block_first; i <= block_last; ++i) {
+    uint32_t keep_bits = 0;
+    if (i == block_first) {
+      keep_bits |= (UINT32_C(1) << (page_first & 31)) - 1;
+    }
+    if (i == block_last && (page_last & 31) != 31) {
+      keep_bits |= ~((UINT32_C(1) << ((page_last & 31) + 1)) - 1);
+    }
+    native_resolve_pages_[i] &= keep_bits;
+  }
 }
 
 }  // namespace gpu

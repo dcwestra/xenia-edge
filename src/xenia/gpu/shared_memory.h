@@ -30,6 +30,8 @@ class SharedMemory {
   static constexpr uint32_t kBufferSize = 1 << kBufferSizeLog2;
 
   virtual ~SharedMemory();
+
+  Memory& memory() const { return memory_; }
   // Call in the implementation-specific ClearCache.
   virtual void ClearCache();
   virtual void SetSystemPageBlocksValidWithGpuDataWritten();
@@ -84,6 +86,17 @@ class SharedMemory {
   // memory copy. Hold the global critical region if relying on this for state
   // transitions such as watch installation.
   bool IsRangeValid(uint32_t start, uint32_t length) const;
+  // Returns whether any page in the range holds data written on the GPU rather
+  // than copied from the guest memory. Hold the global critical region.
+  bool IsRangeGpuWritten(uint32_t start, uint32_t length) const;
+
+  // Number of GPU writes so far, for WasRangeWrittenByGpuSince.
+  uint64_t gpu_write_count() const { return gpu_write_count_; }
+  // Whether the GPU has written to any page in the range since
+  // gpu_write_count returned write_count. Also true if that was too many
+  // writes ago to tell.
+  bool WasRangeWrittenByGpuSince(uint64_t write_count, uint32_t start,
+                                 uint32_t length) const;
 
   void TryFindUploadRange(const uint32_t& block_first,
                           const uint32_t& block_last,
@@ -97,10 +110,9 @@ class SharedMemory {
                              unsigned int& current_upload_range,
                              std::pair<uint32_t, uint32_t>* uploads);
 
-  // Marks the range and, if not exact_range, potentially its surroundings
-  // (to up to the first GPU-written page, as an access violation exception
-  // count optimization) as modified by the CPU, also invalidating GPU-written
-  // pages directly in the range.
+  // Marks the pages of the range as modified by the CPU, also invalidating
+  // GPU-written pages in it. Only these pages, even for an access violation,
+  // so CPU writes next to textures leave them valid.
   std::pair<uint32_t, uint32_t> MemoryInvalidationCallback(
       uint32_t physical_address_start, uint32_t length, bool exact_range);
 
@@ -145,8 +157,6 @@ class SharedMemory {
   // much).
   static constexpr uint32_t kHostGpuMemoryOptimalSparseAllocationLog2 = 22;
   static_assert(kHostGpuMemoryOptimalSparseAllocationLog2 <= kBufferSizeLog2);
-
-  Memory& memory() const { return memory_; }
 
   uint32_t page_size_log2() const { return page_size_log2_; }
 
@@ -221,6 +231,7 @@ class SharedMemory {
   std::unordered_map<uint32_t, uint32_t> logged_range_reuse_frames_;
 
   bool EnsureHostGpuMemoryAllocated(uint32_t start, uint32_t length);
+
   uint32_t host_gpu_memory_sparse_granularity_log2_ = UINT32_MAX;
   std::vector<uint64_t> host_gpu_memory_sparse_allocated_;
   uint32_t host_gpu_memory_sparse_allocations_ = 0;
@@ -267,6 +278,15 @@ class SharedMemory {
   // Bitmap of dirty 64-entry chunks of valid_and_gpu_written, so localized GPU
   // writes only copy the chunks that changed.
   uint32_t dirty_blocks_ = 0;
+
+  // Page ranges of the most recent GPU writes.
+  static constexpr uint32_t kGpuWriteHistorySize = 4096;
+  std::pair<uint32_t, uint32_t> gpu_write_history_[kGpuWriteHistorySize];
+  uint64_t gpu_write_count_ = 0;
+  void RecordGpuWrite(uint32_t page_first, uint32_t page_last) {
+    gpu_write_history_[gpu_write_count_++ % kGpuWriteHistorySize] =
+        std::make_pair(page_first, page_last);
+  }
 
   unsigned num_system_page_flags_ = 0;
 

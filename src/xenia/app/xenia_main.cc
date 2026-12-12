@@ -25,7 +25,9 @@
 #include "xenia/base/threading.h"
 #include "xenia/config.h"
 #include "xenia/emulator.h"
+#include "xenia/kernel/xam/live_friends.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/net/internet_transport.h"
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/redist_installer_wx.h"
 #include "xenia/ui/window.h"
@@ -495,6 +497,10 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
 }
 
 bool EmulatorApp::OnInitialize() {
+  // Discord's launcher on Linux passes its URL, which names no title.
+  if (xe::path_to_utf8(cvars::target).starts_with("discord-")) {
+    cvars::target.clear();
+  }
   // Nobody could answer a dialog in a window that isn't shown or close it.
   if (cvars::disable_ui && !xe::IsUnattended()) {
     xe::FatalError("disable_ui needs unattended.");
@@ -611,12 +617,20 @@ void EmulatorApp::OnDestroy() {
 
   ShutdownEmulatorThreadFromUIThread();
 
+  // Quitting with a title running skips ResetTitle, which reports this.
+  if (emulator_ && emulator_->kernel_state()) {
+    emulator_->kernel_state()->guest_scheduler()->ReportStateOnStop();
+  }
+
   if (cvars::discord) {
     discord::DiscordPresence::Shutdown();
   }
 
   // The profiler needs to shut down before the graphics context.
   Profiler::Shutdown();
+
+  // The exit below skips what tells other instances this one is going.
+  net::LeaveInternet(std::chrono::seconds(1));
 
   // TODO(DrChat): Remove this code and do a proper exit.
   XELOGI("Cheap-skate exit!");
@@ -644,9 +658,20 @@ void EmulatorApp::EmulatorThread() {
 
   emulator_->MountStandardDrives();
 
+  if (cvars::discord && !xe::IsUnattended()) {
+    discord::DiscordPresence::Initialize(
+        [this](const kernel::xam::JoinTicket& ticket) {
+          app_context().CallInUIThread(
+              [this, ticket] { emulator_window_->JoinFromDiscord(ticket); });
+        });
+    emulator_->on_live_party.AddListener(
+        [](const kernel::xam::LiveParty* party) {
+          discord::DiscordPresence::SetParty(party);
+        });
+  }
+
   emulator_->on_launch.AddListener([&](auto title_id, const auto& game_title) {
     if (cvars::discord && !xe::IsUnattended()) {
-      discord::DiscordPresence::Initialize();
       discord::DiscordPresence::PlayingTitle(
           game_title.empty() ? "Unknown Title" : std::string(game_title));
     }

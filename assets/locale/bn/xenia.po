@@ -92,14 +92,6 @@ msgstr "ভলিউম(&V)"
 msgid "(unknown title)"
 msgstr "(অজানা টাইটেল)"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:209
-msgid "50Hz"
-msgstr "50Hz"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:210
-msgid "60Hz"
-msgstr "60Hz"
-
 #: src/xenia/ui/game_list_panel_wx.cc:304
 msgid "Achievements"
 msgstr "অ্যাচিভমেন্ট"
@@ -377,10 +369,6 @@ msgstr "মিশর"
 msgid "El Salvador"
 msgstr "এল সালভাদর"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:227
-msgid "Emulated Display Refresh Rate:"
-msgstr "এমুলেটেড ডিসপ্লে রিফ্রেশ রেট:"
-
 #: src/xenia/ui/quick_settings_dialog_wx.cc:79
 msgid "Emulator Settings"
 msgstr "এমুলেটর সেটিংস"
@@ -437,10 +425,6 @@ msgstr "cvar ফিল্টার করুন"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:97
 msgid "Finland"
 msgstr "ফিনল্যান্ড"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:199
-msgid "Framerate Limit (0 = unlimited):"
-msgstr "ফ্রেমরেট সীমা (0 = সীমাহীন):"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:99
 msgid "France"
@@ -585,10 +569,6 @@ msgstr "%zuটি নতুন আইটেম ইম্পোর্ট কর�
 #: src/xenia/app/emulator_window.cc:1553
 msgid "Import failed"
 msgstr "ইম্পোর্ট ব্যর্থ"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:305
-msgid "In-Process Title Relaunch:"
-msgstr "ইন-প্রসেস টাইটেল রিলঞ্চ:"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:111
 msgid "India"
@@ -817,10 +797,6 @@ msgstr "নিঃশব্দ করুন"
 #: src/xenia/ui/install_progress_dialog_wx.cc:172
 msgid "Name: %s"
 msgstr "নাম: %s"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:175
-msgid "Native"
-msgstr "নেটিভ"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:139
 msgid "Netherlands"
@@ -1203,13 +1179,13 @@ msgstr "সাবস্ক্রিপশন স্তর:"
 msgid "Successfully installed %d package(s)."
 msgstr "সফলভাবে %dটি প্যাকেজ ইনস্টল হয়েছে।"
 
-#: src/xenia/ui/game_list_panel_wx.cc:608
+#: src/xenia/ui/game_list_panel_wx.cc:522
 msgid ""
 "Supported Files|*;*.iso;*.xex;*.zar|Disc Image (*.iso)|*.iso|Disc Archive (*."
-"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files (*.*)|*.*"
+"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files|*"
 msgstr ""
 "সমর্থিত ফাইল|*;*.iso;*.xex;*.zar|ডিস্ক ইমেজ (*.iso)|*.iso|ডিস্ক আর্কাইভ (*.zar)|"
-"*.zar|Xbox এক্সিকিউটেবল (*.xex)|*.xex|সব ফাইল (*.*)|*.*"
+"*.zar|Xbox এক্সিকিউটেবল (*.xex)|*.xex|সব ফাইল|*"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:155
 msgid "Sweden"
@@ -1276,10 +1252,6 @@ msgstr "টাইপ: %s"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:167
 msgid "Ukraine"
 msgstr "ইউক্রেন"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:207
-msgid "Uncapped"
-msgstr "সীমাহীন"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:185
 msgid "Underground"
@@ -1472,10 +1444,6 @@ msgstr "%s কোনো কনটেন্ট প্যাকেজ নয়।
 msgid "(%zu discs)"
 msgstr "(%zu ডিস্ক)"
 
-#: src/xenia/ui/game_info_panel_wx.cc:656
-msgid "All Files (*.*)|*.*"
-msgstr "সব ফাইল (*.*)|*.*"
-
 #: src/xenia/app/emulator_window.cc:439
 msgid "BSD 3-Clause License"
 msgstr "BSD 3-Clause লাইসেন্স"
@@ -1565,10 +1533,6 @@ msgstr "এই টাইটেলের সাথে কোনো প্যা�
 #: src/xenia/ui/game_info_panel_wx.cc:361
 msgid "No profile is signed in."
 msgstr "কোনো প্রোফাইল সাইন ইন করা নেই।"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:331
-msgid "Not supported on macOS"
-msgstr "macOS-এ সমর্থিত নয়"
 
 #: src/xenia/ui/game_info_panel_wx.cc:607
 msgid "Nothing installed."
@@ -1960,3 +1924,56 @@ msgstr "আপডেট পরীক্ষা করুন"
 #: src/xenia/ui/title_update_dialog_wx.cc:253
 msgid "Download"
 msgstr "ডাউনলোড করুন"
+
+#: src/xenia/app/emulator_window.cc:1323
+msgid "&Live sessions..."
+msgstr "Live সেশন(&L)…"
+
+#: src/xenia/ui/game_info_panel_wx.cc:500
+#: src/xenia/ui/game_list_panel_wx.cc:97
+msgid "Players Online"
+msgstr "অনলাইন খেলোয়াড়"
+
+#: src/xenia/ui/game_info_panel_wx.cc:503
+msgid "Online Sessions"
+msgstr "অনলাইন সেশন"
+
+#: src/xenia/ui/game_info_panel_wx.cc:521
+msgid "Peak Players Seen"
+msgstr "সর্বোচ্চ দেখা খেলোয়াড়"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:235
+msgid "Network"
+msgstr "নেটওয়ার্ক"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:242
+msgid "Network Mode:"
+msgstr "নেটওয়ার্ক মোড:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:332
+msgid "Console Language:"
+msgstr "কনসোলের ভাষা:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:338
+msgid "Console Country:"
+msgstr "কনসোলের দেশ:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:186
+msgid "Native (720p)"
+msgstr "নেটিভ (720p)"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:353
+msgid "Shows frames in step with the display's refresh, so they don't tear. Turning VSync off can lower latency, and allows variable refresh rate."
+msgstr "ডিসপ্লের রিফ্রেশের সাথে তাল মিলিয়ে ফ্রেম দেখায়, ফলে ছবি ছিঁড়ে যায় না। VSync বন্ধ করলে লেটেন্সি কমতে পারে, এবং ভেরিয়েবল রিফ্রেশ রেট ব্যবহার করা যায়।"
+
+#: src/xenia/app/emulator_window.cc:3033
+msgid "Xbox Live: Connected"
+msgstr "Xbox Live: সংযুক্ত"
+
+#: src/xenia/app/emulator_window.cc:3035
+msgid "Xbox Live: Not connected"
+msgstr "Xbox Live: সংযুক্ত নয়"
+
+#: src/xenia/app/emulator_window.cc:3031
+msgid "Xbox Live: Not enabled"
+msgstr "Xbox Live: সক্রিয় নয়"

@@ -27,9 +27,10 @@
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/xam_live.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_state.h"
-#include "xenia/kernel/xam/xam_system_link.h"
+#include "xenia/kernel/xam/xam_xnet.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_ob.h"
@@ -162,10 +163,10 @@ KernelState::~KernelState() {
     dpcs.event.reset();
   }
 
-  // The object table reset below would otherwise join the System Link worker
+  // The object table reset below would otherwise join the XNet worker
   // under the global critical region, which the worker's callbacks need.
   if (auto xam = GetKernelModule<xam::XamModule>("xam.xex")) {
-    xam->ShutdownSystemLink();
+    xam->ShutdownXNet();
   }
 
   executable_module_.reset();
@@ -659,6 +660,11 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
   if (XFAILED(result)) {
     XELOGE("Could not create launch thread: {:08X}", result);
     return nullptr;
+  }
+
+  // XAM's task workers are already waiting when a title starts.
+  if (auto xam = GetKernelModule<xam::XamModule>("xam.xex")) {
+    xam->task_pool().Start();
   }
 
   return thread;
@@ -1247,17 +1253,29 @@ void KernelState::PowerOff() {
   TerminateTitle();
 }
 
-void KernelState::RegisterThread(XThread* thread) {
+uint32_t KernelState::RegisterThread(XThread* thread, uint32_t process) {
   auto global_lock = global_critical_region_.Acquire();
-  threads_by_id_[thread->thread_id()] = thread;
+  // Host threads aren't console threads, so they take no title thread ID even
+  // in the title process.
+  auto& table =
+      thread->is_guest_thread() &&
+              memory_->TranslateVirtual<X_KPROCESS*>(process)->process_type ==
+                  X_PROCTYPE_TITLE
+          ? title_thread_ids_
+          : system_thread_ids_;
+  const uint32_t thread_id = table.Allocate();
+  threads_by_id_[thread_id] = thread;
+  return thread_id;
 }
 
 void KernelState::UnregisterThread(XThread* thread) {
   auto global_lock = global_critical_region_.Acquire();
-  auto it = threads_by_id_.find(thread->thread_id());
-  if (it != threads_by_id_.end()) {
-    threads_by_id_.erase(it);
-  }
+  const uint32_t thread_id = thread->thread_id();
+  threads_by_id_.erase(thread_id);
+  auto& table = thread_id >> 24 == title_thread_ids_.high_byte()
+                    ? title_thread_ids_
+                    : system_thread_ids_;
+  table.Release(thread_id);
 }
 
 // The kernel only notifies DLLs about threads of the title process. A thread of
@@ -1356,6 +1374,15 @@ std::vector<uint32_t> KernelState::GetAllThreadIDs() {
 }
 
 void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
+  // Asked outside the global lock, which XNet callbacks take while holding
+  // XNet's own lock.
+  const uint32_t logon_state = (listener->mask() & kXNotifyLive)
+                                   ? xam::LogonState(this)
+                                   : xam::kLogonDisconnected;
+  // An invite accepted before the title started waits for it.
+  const auto invited = (listener->mask() & kXNotifyLive)
+                           ? xam::PendingInviteUser(this)
+                           : std::nullopt;
   auto global_lock = global_critical_region_.Acquire();
   notify_listeners_.push_back(retain_object(listener));
 
@@ -1377,11 +1404,13 @@ void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
   }
   if (!has_notified_live_startup_ && listener->mask() & kXNotifyLive) {
     has_notified_live_startup_ = true;
-    // X_ONLINE_S_LOGON_DISCONNECTED
     listener->EnqueueNotification(kXNotificationLiveConnectionChanged,
-                                  0x001510F1L);
+                                  logon_state);
     listener->EnqueueNotification(kXNotificationLiveLinkStateChanged,
-                                  xam::SystemLinkEnabled());
+                                  xam::XNetEnabled());
+    if (invited) {
+      listener->EnqueueNotification(kXNotificationLiveInviteAccepted, *invited);
+    }
   }
 
   // The first music player listener starts with its state and controller,
@@ -1451,6 +1480,20 @@ void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
   }
 }
 
+void KernelState::PendOverlapped(uint32_t overlapped_ptr) {
+  auto ptr = memory()->TranslateVirtual(overlapped_ptr);
+  XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
+  if (event_handle) {
+    auto ev = object_table()->LookupObject<XObject>(event_handle);
+
+    assert_not_null(ev);
+    if (ev && ev->type() == XObject::Type::Event) {
+      ev.get<XEvent>()->Reset();
+    }
+  }
+}
+
 void KernelState::CompleteOverlappedImmediate(uint32_t overlapped_ptr,
                                               X_RESULT result) {
   // TODO(gibbed): there are games that check 'length' of overlapped as
@@ -1509,18 +1552,8 @@ void KernelState::CompleteOverlappedDeferredEx(
     std::function<X_RESULT(uint32_t&, uint32_t&)> completion_callback,
     uint32_t overlapped_ptr, std::function<void()> pre_callback,
     std::function<void()> post_callback) {
-  auto ptr = memory()->TranslateVirtual(overlapped_ptr);
-  XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+  PendOverlapped(overlapped_ptr);
   const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
-  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
-  if (event_handle) {
-    auto ev = object_table()->LookupObject<XObject>(event_handle);
-
-    assert_not_null(ev);
-    if (ev && ev->type() == XObject::Type::Event) {
-      ev.get<XEvent>()->Reset();
-    }
-  }
   std::lock_guard lock(dispatch_mutex_);
   dispatch_queue_.push_back([this, completion_callback, overlapped_ptr,
                              thread_handle, pre_callback, post_callback]() {

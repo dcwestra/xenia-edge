@@ -10,10 +10,11 @@
 // Asio must be included before Windows headers to avoid macro conflicts
 #include <asio.hpp>
 
-#include "xenia/kernel/xam/xam_system_link.h"
+#include "xenia/kernel/xam/xam_xnet.h"
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -27,8 +28,10 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/cpu/processor.h"
+#include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/xam/xam_live.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_crypt.h"
 #include "xenia/kernel/xboxkrnl/xecrypt_sha.h"
@@ -36,17 +39,23 @@
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/net/host_interfaces.h"
+#include "xenia/net/internet_transport.h"
+#include "xenia/net/nostr/relay_pool.h"
 #include "xenia/net/packet_transport.h"
 
-DEFINE_string(systemlink_transport, "tunnel",
-              "How System Link traffic travels. \"tunnel\" sends it straight "
-              "to other Xenia instances on this LAN and is the better choice "
-              "for Xenia-to-Xenia play. \"kai\" goes through an XLink Kai "
-              "engine, which reaches Xbox 360 consoles and players over the "
-              "internet. \"off\" turns System Link off for every title. While "
-              "systemlink_cross_platform is on, titles with cross-platform "
-              "System Link use the local network in place of the tunnel or "
-              "Kai.",
+DEFINE_string(network_transport, "tunnel",
+              "How the console's network traffic travels. \"tunnel\" sends "
+              "it straight to other Xenia instances on this LAN and, through "
+              "network_nostr_relays, to those in this console's Live sessions "
+              "over the internet. It is the better choice for Xenia-to-Xenia "
+              "play. \"kai\" goes through an XLink Kai engine, which reaches "
+              "Xbox 360 consoles and players over the internet in System Link "
+              "games. It is the only way to play with real consoles, which "
+              "Live sessions can't reach. \"off\" turns "
+              "the network off for every title. While "
+              "systemlink_cross_platform is on, titles with "
+              "cross-platform System Link use the local network in place of "
+              "the tunnel or Kai.",
               "Network");
 DEFINE_bool(systemlink_cross_platform, false,
             "Lets Shadowrun, Lost Planet Colonies, Aliens: Colonial Marines "
@@ -60,17 +69,48 @@ DEFINE_string(systemlink_cross_platform_interface, "auto",
               "Network interface that cross-platform System Link uses. "
               "\"auto\" picks the one with the default route.",
               "Network");
-DEFINE_string(systemlink_kai_engine, "127.0.0.1",
+DEFINE_string(network_kai_engine, "127.0.0.1",
               "IPv4 address of the XLink Kai engine. An engine on another "
               "machine needs \"Allow remote DDS connections\" turned on in its "
               "settings.",
               "Network");
-DEFINE_int32(systemlink_tunnel_port, 36020,
-             "UDP port of the System Link tunnel, the same on every instance.",
+DEFINE_int32(network_tunnel_port, 36020,
+             "UDP port of the network tunnel, the same on every instance.",
              "Network");
-DEFINE_string(systemlink_tunnel_address, "255.255.255.255",
-              "Where the System Link tunnel sends: the LAN broadcast address "
+DEFINE_string(network_tunnel_address, "255.255.255.255",
+              "Where the network tunnel sends: the LAN broadcast address "
               "or the IPv4 address of one other instance.",
+              "Network");
+DEFINE_bool(network_live_local_only, false,
+            "Keeps Live sessions on the local network. They aren't listed on "
+            "the Nostr relays, searches don't look there and players over "
+            "the internet can't join them.",
+            "Network");
+DEFINE_string(network_test_room, "",
+              "For testing play over the internet: Xenia instances that set "
+              "the same room name join each other's network, as if they were "
+              "on one LAN. Anyone who knows the name can join. Empty leaves "
+              "it off.",
+              "Network");
+DEFINE_string(network_nostr_relays,
+              "wss://nos.lol wss://nostr.mom wss://offchain.pub "
+              "wss://nostr.bitcoiner.social wss://relay.nostr.net "
+              "wss://yabu.me wss://relay.ditto.pub wss://relay.snort.social",
+              "Nostr relays, separated by spaces, through which Xenia "
+              "instances find each other to play over the internet.",
+              "Network");
+DEFINE_bool(network_upnp, true,
+            "Asks the router, with UPnP, to forward the ports Live sessions "
+            "use from the internet while they last, so players behind "
+            "stricter NATs can reach this one.",
+            "Network");
+DEFINE_string(network_stun_servers,
+              "stun.cloudflare.com:3478 stun.l.google.com:19302",
+              "STUN servers, as host:port separated by spaces, that tell "
+              "Xenia its public address for play over the internet. "
+              "Connections use the first. The first two that answer also "
+              "tell what kind of NAT this network has. Empty reaches only "
+              "instances on the same network.",
               "Network");
 
 namespace xe {
@@ -147,7 +187,7 @@ std::optional<uint32_t> ParseAddress(const std::string& text) {
   asio::error_code ec;
   const auto address = asio::ip::make_address_v4(text, ec);
   if (ec) {
-    XELOGE("System Link: \"{}\" is not an IPv4 address", text);
+    XELOGE("XNet: \"{}\" is not an IPv4 address", text);
     return std::nullopt;
   }
   return address.to_uint();
@@ -155,36 +195,86 @@ std::optional<uint32_t> ParseAddress(const std::string& text) {
 
 std::unique_ptr<net::secure::PacketTransport> OpenTransport(
     const net::secure::Mac& mac) {
-  const std::string& name = cvars::systemlink_transport;
+  const std::string& name = cvars::network_transport;
   std::string error;
   std::unique_ptr<net::secure::PacketTransport> transport;
   if (name == "kai") {
-    const auto engine = ParseAddress(cvars::systemlink_kai_engine);
+    const auto engine = ParseAddress(cvars::network_kai_engine);
     if (!engine) {
       return nullptr;
     }
     transport = net::secure::OpenKaiTransport(
         mac, {*engine, net::secure::kKaiEngine.port}, error);
   } else if (name == "tunnel") {
-    const auto destination = ParseAddress(cvars::systemlink_tunnel_address);
-    const int32_t port = cvars::systemlink_tunnel_port;
+    const auto destination = ParseAddress(cvars::network_tunnel_address);
+    const int32_t port = cvars::network_tunnel_port;
     if (!destination) {
       return nullptr;
     }
     if (port <= 0 || port > 0xFFFF) {
-      XELOGE("System Link: tunnel port {} is out of range", port);
+      XELOGE("XNet: tunnel port {} is out of range", port);
       return nullptr;
     }
     transport = net::secure::OpenUdpTunnelTransport(
         mac, uint16_t(port), {{*destination, uint16_t(port)}}, error);
   } else {
-    XELOGE("System Link: unknown transport \"{}\"", name);
+    XELOGE("XNet: unknown transport \"{}\"", name);
     return nullptr;
   }
   if (!transport) {
-    XELOGE("System Link: {}", error);
+    XELOGE("XNet: {}", error);
   }
   return transport;
+}
+
+// Adds the instances in this console's Live sessions and network_test_room to
+// |lan| unless there are no relays or the STUN server doesn't parse. Sessions
+// are listed for copies of the title with |lan_key|.
+std::unique_ptr<net::secure::PacketTransport> AddInternet(
+    KernelState* kernel_state,
+    std::unique_ptr<net::secure::PacketTransport> lan, uint32_t title_id,
+    const net::Key& lan_key) {
+  net::InternetConfig config;
+  config.relays = net::nostr::SplitRelayList(cvars::network_nostr_relays);
+  if (config.relays.empty()) {
+    XELOGE("XNet: no Nostr relays to find other instances through");
+    return lan;
+  }
+  // Separated like relays.
+  for (const std::string& stun :
+       net::nostr::SplitRelayList(cvars::network_stun_servers)) {
+    const size_t colon = stun.rfind(':');
+    uint32_t port = 0;
+    bool valid = colon != std::string::npos && colon;
+    if (valid) {
+      const char* digits_end = stun.data() + stun.size();
+      const auto [end, error] =
+          std::from_chars(stun.data() + colon + 1, digits_end, port);
+      valid =
+          error == std::errc() && end == digits_end && port && port <= 0xFFFF;
+    }
+    if (!valid) {
+      XELOGE("XNet: \"{}\" is not a STUN server as host:port", stun);
+      return lan;
+    }
+    config.stun_servers.push_back({stun.substr(0, colon), uint16_t(port)});
+  }
+  if (!config.stun_servers.empty()) {
+    config.room.stun_host = config.stun_servers[0].host;
+    config.room.stun_port = config.stun_servers[0].port;
+  }
+  XELOGI("XNet: Live sessions reach the internet through {} Nostr relays",
+         config.relays.size());
+  const std::string& room = cvars::network_test_room;
+  config.test_room.assign(room.begin(), room.end());
+  config.listings.title_id = title_id;
+  config.listings.title_version = kernel_state->emulator()->title_version();
+  config.listings.title_secret.assign(lan_key.begin(), lan_key.end());
+  config.upnp = cvars::network_upnp;
+  config.relays_reached = [kernel_state] {
+    ShowLiveToast(kernel_state, "Relay Connected");
+  };
+  return net::OpenInternetTransport(std::move(lan), std::move(config));
 }
 
 // Titles with cross-platform System Link play on the host network as a
@@ -240,7 +330,7 @@ std::unique_ptr<net::secure::PacketTransport> OpenCrossPlatformTransport(
 
 }  // namespace
 
-bool SystemLinkEnabled() { return cvars::systemlink_transport != "off"; }
+bool XNetEnabled() { return cvars::network_transport != "off"; }
 
 bool CrossPlatformTitle(KernelState* kernel_state) {
   auto module = kernel_state->GetExecutableModule();
@@ -256,9 +346,9 @@ bool CrossPlatformSystemLink(KernelState* kernel_state) {
   return cvars::systemlink_cross_platform && CrossPlatformTitle(kernel_state);
 }
 
-std::unique_ptr<net::SystemLink> CreateSystemLink(KernelState* kernel_state,
-                                                  uint16_t port) {
-  if (!SystemLinkEnabled()) {
+std::unique_ptr<net::XNet> CreateXNet(KernelState* kernel_state,
+                                      uint16_t port) {
+  if (!XNetEnabled()) {
     return nullptr;
   }
   auto module = kernel_state->GetExecutableModule();
@@ -268,7 +358,7 @@ std::unique_ptr<net::SystemLink> CreateSystemLink(KernelState* kernel_state,
   if (!execution ||
       !module->xex_module()->GetOptHeader(XEX_HEADER_LAN_KEY, &lan_key) ||
       !lan_key) {
-    XELOGE("System Link: the title has no LAN key");
+    XELOGE("XNet: the title has no LAN key");
     return nullptr;
   }
   net::Key key;
@@ -281,7 +371,7 @@ std::unique_ptr<net::SystemLink> CreateSystemLink(KernelState* kernel_state,
   }
   auto broadcast = DeriveBroadcast(key, cross_platform);
   if (!broadcast) {
-    XELOGE("System Link: no platform key to derive the LAN keys");
+    XELOGE("XNet: no platform key to derive the LAN keys");
     return nullptr;
   }
 
@@ -292,6 +382,11 @@ std::unique_ptr<net::SystemLink> CreateSystemLink(KernelState* kernel_state,
     transport = OpenCrossPlatformTransport(*association.cross_platform, port);
   } else {
     transport = OpenTransport(kernel_state->xconfig()->mac_address());
+    if (transport && cvars::network_transport == "tunnel" &&
+        !cvars::network_live_local_only) {
+      transport = AddInternet(kernel_state, std::move(transport),
+                              execution->title_id, key);
+    }
   }
   if (!transport) {
     return nullptr;
@@ -313,22 +408,22 @@ std::unique_ptr<net::SystemLink> CreateSystemLink(KernelState* kernel_state,
     // it since frames go by MAC.
     address = 0xA9FE0000 | (uint32_t(1 + mac[4] % 254) << 8) | mac[5];
     XELOGI(
-        "System Link: {} transport, MAC "
+        "XNet: {} transport, MAC "
         "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        cvars::systemlink_transport, mac[0], mac[1], mac[2], mac[3], mac[4],
+        cvars::network_transport, mac[0], mac[1], mac[2], mac[3], mac[4],
         mac[5]);
   }
-  auto link = std::make_unique<net::SystemLink>(address, std::move(transport),
-                                                std::move(association));
-  link->SetSystemLinkPort(port);
-  return link;
+  auto xnet = std::make_unique<net::XNet>(address, std::move(transport),
+                                          std::move(association));
+  xnet->SetSystemLinkPort(port);
+  return xnet;
 }
 
-std::shared_ptr<net::SystemLink> GetSystemLink(KernelState* kernel_state) {
-  if (!SystemLinkEnabled()) {
+std::shared_ptr<net::XNet> GetXNet(KernelState* kernel_state) {
+  if (!XNetEnabled()) {
     return nullptr;
   }
-  return kernel_state->GetKernelModule<XamModule>("xam.xex")->system_link();
+  return kernel_state->GetKernelModule<XamModule>("xam.xex")->xnet();
 }
 
 struct EthernetIntercept::Queue {
@@ -346,7 +441,7 @@ EthernetIntercept::EthernetIntercept(KernelState* kernel_state)
 
 EthernetIntercept::~EthernetIntercept() {
   {
-    // The System Link can outlive this and still hand frames over.
+    // XNet can outlive this and still hand frames over.
     std::lock_guard lock(queue_->mutex);
     queue_->receive = 0;
     queue_->frames.clear();
@@ -356,7 +451,7 @@ EthernetIntercept::~EthernetIntercept() {
   }
 }
 
-uint32_t EthernetIntercept::SetCallbacks(net::SystemLink& link, uint32_t caller,
+uint32_t EthernetIntercept::SetCallbacks(net::XNet& xnet, uint32_t caller,
                                          uint32_t receive, uint32_t context) {
   std::lock_guard lock(queue_->mutex);
   if (!receive) {
@@ -365,7 +460,7 @@ uint32_t EthernetIntercept::SetCallbacks(net::SystemLink& link, uint32_t caller,
     }
     queue_->caller = queue_->receive = queue_->context = 0;
     queue_->frames.clear();
-    link.SetFrameReceiver(nullptr);
+    xnet.SetFrameReceiver(nullptr);
     return 0;
   }
   if (queue_->caller) {
@@ -377,7 +472,7 @@ uint32_t EthernetIntercept::SetCallbacks(net::SystemLink& link, uint32_t caller,
   queue_->caller = caller;
   queue_->receive = receive;
   queue_->context = context;
-  link.SetFrameReceiver([queue = queue_](std::span<const uint8_t> frame) {
+  xnet.SetFrameReceiver([queue = queue_](std::span<const uint8_t> frame) {
     {
       std::lock_guard lock(queue->mutex);
       // A full receive ring drops what arrives.

@@ -91,14 +91,6 @@ msgstr "&Volume"
 msgid "(unknown title)"
 msgstr "(onbekende titel)"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:209
-msgid "50Hz"
-msgstr "50 Hz"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:210
-msgid "60Hz"
-msgstr "60 Hz"
-
 #: src/xenia/ui/game_list_panel_wx.cc:304
 msgid "Achievements"
 msgstr "Prestaties"
@@ -376,10 +368,6 @@ msgstr "Egypte"
 msgid "El Salvador"
 msgstr "El Salvador"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:227
-msgid "Emulated Display Refresh Rate:"
-msgstr "Geëmuleerde verversingsfrequentie:"
-
 #: src/xenia/ui/quick_settings_dialog_wx.cc:79
 msgid "Emulator Settings"
 msgstr "Emulatorinstellingen"
@@ -436,10 +424,6 @@ msgstr "Cvars filteren"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:97
 msgid "Finland"
 msgstr "Finland"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:199
-msgid "Framerate Limit (0 = unlimited):"
-msgstr "Framerate-limiet (0 = onbeperkt):"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:99
 msgid "France"
@@ -584,10 +568,6 @@ msgstr "%zu nieuwe items importeren"
 #: src/xenia/app/emulator_window.cc:1553
 msgid "Import failed"
 msgstr "Importeren mislukt"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:305
-msgid "In-Process Title Relaunch:"
-msgstr "In-process titel herstarten:"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:111
 msgid "India"
@@ -816,10 +796,6 @@ msgstr "Dempen"
 #: src/xenia/ui/install_progress_dialog_wx.cc:172
 msgid "Name: %s"
 msgstr "Naam: %s"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:175
-msgid "Native"
-msgstr "Native"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:139
 msgid "Netherlands"
@@ -1203,14 +1179,13 @@ msgstr "Abonnementsniveau:"
 msgid "Successfully installed %d package(s)."
 msgstr "%d pakket(ten) succesvol geïnstalleerd."
 
-#: src/xenia/ui/game_list_panel_wx.cc:608
+#: src/xenia/ui/game_list_panel_wx.cc:522
 msgid ""
 "Supported Files|*;*.iso;*.xex;*.zar|Disc Image (*.iso)|*.iso|Disc Archive (*."
-"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files (*.*)|*.*"
+"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files|*"
 msgstr ""
 "Ondersteunde bestanden|*;*.iso;*.xex;*.zar|Disc-image (*.iso)|*.iso|Disc-"
-"archief (*.zar)|*.zar|Xbox-uitvoerbaar bestand (*.xex)|*.xex|Alle bestanden "
-"(*.*)|*.*"
+"archief (*.zar)|*.zar|Xbox-uitvoerbaar bestand (*.xex)|*.xex|Alle bestanden|*"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:155
 msgid "Sweden"
@@ -1277,10 +1252,6 @@ msgstr "Type: %s"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:167
 msgid "Ukraine"
 msgstr "Oekraïne"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:207
-msgid "Uncapped"
-msgstr "Onbeperkt"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:185
 msgid "Underground"
@@ -1477,10 +1448,6 @@ msgstr "%s is geen inhoudspakket."
 msgid "(%zu discs)"
 msgstr "(%zu discs)"
 
-#: src/xenia/ui/game_info_panel_wx.cc:656
-msgid "All Files (*.*)|*.*"
-msgstr "Alle bestanden (*.*)|*.*"
-
 #: src/xenia/app/emulator_window.cc:439
 msgid "BSD 3-Clause License"
 msgstr "BSD 3-Clause-licentie"
@@ -1570,10 +1537,6 @@ msgstr "Er zijn geen patches meegeleverd voor deze titel."
 #: src/xenia/ui/game_info_panel_wx.cc:361
 msgid "No profile is signed in."
 msgstr "Er is geen profiel aangemeld."
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:331
-msgid "Not supported on macOS"
-msgstr "Niet ondersteund op macOS"
 
 #: src/xenia/ui/game_info_panel_wx.cc:607
 msgid "Nothing installed."
@@ -1965,3 +1928,56 @@ msgstr "Controleren op updates"
 #: src/xenia/ui/title_update_dialog_wx.cc:253
 msgid "Download"
 msgstr "Downloaden"
+
+#: src/xenia/app/emulator_window.cc:1323
+msgid "&Live sessions..."
+msgstr "&Live-sessies…"
+
+#: src/xenia/ui/game_info_panel_wx.cc:500
+#: src/xenia/ui/game_list_panel_wx.cc:97
+msgid "Players Online"
+msgstr "Spelers online"
+
+#: src/xenia/ui/game_info_panel_wx.cc:503
+msgid "Online Sessions"
+msgstr "Onlinesessies"
+
+#: src/xenia/ui/game_info_panel_wx.cc:521
+msgid "Peak Players Seen"
+msgstr "Meeste spelers gezien"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:235
+msgid "Network"
+msgstr "Netwerk"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:242
+msgid "Network Mode:"
+msgstr "Netwerkmodus:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:332
+msgid "Console Language:"
+msgstr "Taal van de console:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:338
+msgid "Console Country:"
+msgstr "Land van de console:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:186
+msgid "Native (720p)"
+msgstr "Native (720p)"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:353
+msgid "Shows frames in step with the display's refresh, so they don't tear. Turning VSync off can lower latency, and allows variable refresh rate."
+msgstr "Toont beelden in de maat van de verversing van het scherm, zodat het beeld niet scheurt. VSync uitzetten kan de latentie verlagen en maakt een variabele verversingsfrequentie mogelijk."
+
+#: src/xenia/app/emulator_window.cc:3033
+msgid "Xbox Live: Connected"
+msgstr "Xbox Live: Verbonden"
+
+#: src/xenia/app/emulator_window.cc:3035
+msgid "Xbox Live: Not connected"
+msgstr "Xbox Live: Niet verbonden"
+
+#: src/xenia/app/emulator_window.cc:3031
+msgid "Xbox Live: Not enabled"
+msgstr "Xbox Live: Niet ingeschakeld"

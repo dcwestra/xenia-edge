@@ -93,6 +93,8 @@ constexpr SortOption kSortOptions[] = {
      wxTRANSLATE("Last Played"), true},
     {GameListPanel::SortKey::kTitle, "title", wxTRANSLATE("Title"), false},
     {GameListPanel::SortKey::kStatus, "status", wxTRANSLATE("Status"), false},
+    {GameListPanel::SortKey::kPlayersOnline, "players_online",
+     wxTRANSLATE("Players Online"), true},
 };
 
 std::string ToLower(std::string_view s) {
@@ -317,6 +319,7 @@ void GameListPanel::Reload() {
     e.version = g.version;
     e.title_name = g.name;
     e.last_run_time = g.last_played;
+    e.peak_players = g.peak_players;
     e.path = g.paths.empty() ? std::filesystem::path{} : g.default_path().path;
     e.discs.reserve(g.paths.size());
     for (const auto& p : g.paths) {
@@ -589,6 +592,7 @@ void GameListPanel::RefreshInfoPane() {
   }
   ShowInfoPane(true);
   selected_key_ = entry->key();
+  info_panel_->SetOnline(OnlineFor(entry->title_id));
   GameInfoPanel::TitleStats stats;
   stats.last_played = entry->last_run_time;
   stats.achievements_unlocked = entry->achievements_unlocked;
@@ -792,6 +796,60 @@ void GameListPanel::FocusSearch() {
     search_->SetFocus();
   }
 }
+void GameListPanel::SetOnline(
+    std::optional<std::map<uint32_t, OnlineCount>> online) {
+  online_ = std::move(online);
+  RecordPeakPlayers();
+  // Both orders fall back on players online.
+  if (sort_key_ == SortKey::kPlayersOnline ||
+      sort_key_ == SortKey::kLastPlayed) {
+    Repopulate();
+    return;
+  }
+  for (size_t row = 0; row < visible_indices_.size(); ++row) {
+    grid_->SetItemBadge(row,
+                        OnlineBadge(entries_[visible_indices_[row]].title_id));
+  }
+  if (const Entry* entry = SelectedEntry()) {
+    info_panel_->SetOnline(OnlineFor(entry->title_id));
+  }
+}
+
+void GameListPanel::RecordPeakPlayers() {
+  auto* library = emulator_window_ ? emulator_window_->game_library() : nullptr;
+  if (!library || !online_) {
+    return;
+  }
+  const Entry* selected = SelectedEntry();
+  for (const auto& [title_id, online] : *online_) {
+    if (!library->RecordPeakPlayers(title_id, online.players)) {
+      continue;
+    }
+    for (auto& entry : entries_) {
+      if (entry.title_id == title_id) {
+        entry.peak_players = std::max(entry.peak_players, online.players);
+      }
+    }
+    if (selected && selected->title_id == title_id) {
+      info_panel_->RefreshPeakPlayers();
+    }
+  }
+}
+
+std::optional<OnlineCount> GameListPanel::OnlineFor(uint32_t title_id) const {
+  if (!online_) {
+    return std::nullopt;
+  }
+  const auto found = online_->find(title_id);
+  return found != online_->end() ? found->second : OnlineCount();
+}
+
+wxString GameListPanel::OnlineBadge(uint32_t title_id) const {
+  const auto online = OnlineFor(title_id);
+  return online && online->players ? wxString::Format("%u", online->players)
+                                   : wxString();
+}
+
 void GameListPanel::SortEntries() {
   auto cmp = [this](const Entry& a, const Entry& b) -> bool {
     auto less_then = [this](bool a_lt_b) {
@@ -806,6 +864,18 @@ void GameListPanel::SortEntries() {
       const std::string lb = ToLower(b.title_name);
       return la == lb ? false : less_then(la < lb);
     };
+    // Players online now, then games that had players before ahead of those
+    // never seen.
+    auto by_online = [&]() {
+      const auto oa = OnlineFor(a.title_id).value_or(OnlineCount());
+      const auto ob = OnlineFor(b.title_id).value_or(OnlineCount());
+      if (oa.players != ob.players) {
+        return less_then(oa.players < ob.players);
+      }
+      return a.peak_players != b.peak_players
+                 ? less_then(a.peak_players < b.peak_players)
+                 : by_title();
+    };
     switch (sort_key_) {
       case SortKey::kStatus: {
         // Ascending puts the best (Playable) first.
@@ -816,7 +886,9 @@ void GameListPanel::SortEntries() {
       case SortKey::kLastPlayed:
         return a.last_run_time != b.last_run_time
                    ? less_then(a.last_run_time < b.last_run_time)
-                   : by_title();
+                   : by_online();
+      case SortKey::kPlayersOnline:
+        return by_online();
       case SortKey::kTitle:
       default:
         return by_title();
@@ -873,6 +945,7 @@ void GameListPanel::Repopulate() {
     if (e.discs.size() > 1) {
       item.sublabel = wxString::Format(_("(%zu discs)"), e.discs.size());
     }
+    item.badge = OnlineBadge(e.title_id);
     // The card shows a shortened title and a colored dot; spell both out.
     const wxString version = wxString::FromUTF8(VersionToString(e.version));
     item.tooltip = item.label + "\n" +

@@ -631,6 +631,36 @@ inline uint32_t AddWindowOffsetToEdramBase(uint32_t base_tiles,
 // the render target are actually used to make sure the host driver doesn't try
 // to take a slow path involving reading and mixing if there are any disabled
 // components even if they don't actually exist).
+// For a 16-bit fixed render target the host stores remapped to -1...1, by
+// 1024/32767, whether the color and the alpha the pixel shader writes are
+// remapped too. A source factor taking the destination, which is stored
+// remapped, needs the source without the remap for their product to be in
+// the stored units. An alpha the target doesn't store is only a blend factor.
+inline void GetFixed16RemappedOutputs(reg::RB_BLENDCONTROL blend_control,
+                                      bool has_alpha, bool alpha_written,
+                                      bool& color_remapped_out,
+                                      bool& alpha_remapped_out) {
+  bool blending = (blend_control.value & 0x1FFF1FFF) != 0x00010001;
+  auto takes_destination = [&](xenos::BlendOp op, xenos::BlendFactor factor,
+                               bool alpha_control) {
+    // The host's MIN and MAX don't apply factors.
+    if (!blending || op == xenos::BlendOp::kMin || op == xenos::BlendOp::kMax) {
+      return false;
+    }
+    // In the alpha control a color factor is the alpha one.
+    if (factor == xenos::BlendFactor::kDstAlpha ||
+        (alpha_control && factor == xenos::BlendFactor::kDstColor)) {
+      return has_alpha;
+    }
+    return factor == xenos::BlendFactor::kDstColor;
+  };
+  color_remapped_out = !takes_destination(blend_control.color_comb_fcn,
+                                          blend_control.color_srcblend, false);
+  alpha_remapped_out = has_alpha && alpha_written &&
+                       !takes_destination(blend_control.alpha_comb_fcn,
+                                          blend_control.alpha_srcblend, true);
+}
+
 uint32_t GetNormalizedColorMask(const RegisterFile& regs,
                                 uint32_t pixel_shader_writes_color_targets);
 
@@ -663,8 +693,26 @@ struct MemExportRange {
 
 // Gathers memory ranges involved in memexports in the shader with the float
 // constants from the registers, adding them to ranges_out.
+// is_r0_x_vertex_index is for a vertex shader the host starts with r0.x = the
+// clamped vertex index. A stream is then narrowed to the elements the draw can
+// write if the shader calculates the export indices from what's known for the
+// draw.
+// is_range_fully_written_out receives whether one range was added to an empty
+// ranges_out and the draw writes every byte of it, as long as the shader is
+// invoked for each vertex index of the draw.
 void AddMemExportRanges(const RegisterFile& regs, const Shader& shader,
-                        std::vector<MemExportRange>& ranges_out);
+                        std::vector<MemExportRange>& ranges_out,
+                        bool is_r0_x_vertex_index = false,
+                        bool* is_range_fully_written_out = nullptr);
+
+// Narrows the buffer of a vertex fetch constant, as a range of bytes, to the
+// part the vertex shader can fetch if every fetch from it is indexed by the
+// vertex index, which is clamped to VGT_MIN_VTX_INDX and VGT_MAX_VTX_INDX.
+// Leaves the range unchanged otherwise.
+void GetVertexFetchReadRange(
+    const RegisterFile& regs, const Shader& vertex_shader,
+    Shader::HostVertexShaderType host_vertex_shader_type,
+    uint32_t fetch_constant_index, uint32_t& start, uint32_t& length);
 
 // To avoid passing values that the shader won't understand (even though
 // Direct3D 9 shouldn't pass them anyway).

@@ -122,6 +122,10 @@ PipelineCache::PipelineCache(D3D12CommandProcessor& command_processor,
       bindless_resources_used_(bindless_resources_used),
       zpd_hybrid_supported_(zpd_hybrid_supported),
       depth_bias_dynamic_(depth_bias_dynamic),
+      precise_interpolation_(
+          cvars::precise_interpolation &&
+          command_processor.GetD3D12Provider().GetAdapterVendorID() ==
+              ui::GraphicsProvider::GpuVendorID::kNvidia),
       guest_shader_cache_(*this, register_file, render_target_cache) {}
 
 PipelineCache::~PipelineCache() { Shutdown(); }
@@ -162,14 +166,12 @@ bool PipelineCache::Initialize() {
     zpd_total_depth_only_pixel_shader_ =
         TranslateDepthOnlyPixelShader(translator.CreateDepthOnlyFragmentShader(
             DepthStencilMode::kNoModifiers, true));
-    if (render_target_cache_.depth_float24_convert_in_pixel_shader()) {
-      zpd_total_float24_truncate_pixel_shader_ = TranslateDepthOnlyPixelShader(
-          translator.CreateDepthOnlyFragmentShader(
-              DepthStencilMode::kFloat24Truncating, true));
-      zpd_total_float24_round_pixel_shader_ = TranslateDepthOnlyPixelShader(
-          translator.CreateDepthOnlyFragmentShader(
-              DepthStencilMode::kFloat24Rounding, true));
-    }
+    zpd_total_float24_truncate_pixel_shader_ =
+        TranslateDepthOnlyPixelShader(translator.CreateDepthOnlyFragmentShader(
+            DepthStencilMode::kFloat24Truncating, true));
+    zpd_total_float24_round_pixel_shader_ =
+        TranslateDepthOnlyPixelShader(translator.CreateDepthOnlyFragmentShader(
+            DepthStencilMode::kFloat24Rounding, true));
     if (zpd_total_depth_only_pixel_shader_.empty()) {
       XELOGE(
           "spirv_to_dxil: failed to generate a ZPD Total depth-only pixel "
@@ -318,10 +320,8 @@ void PipelineCache::InitializeShaderStorage(
 
   if (ReplayStoredPipelines(
           pipeline_stored_descriptions,
-          [this](const PipelineStoredDescription& pipeline_stored_description,
-                 Shader*& vertex_shader) {
-            return QueueStoredPipeline(pipeline_stored_description,
-                                       vertex_shader);
+          [this](const PipelineStoredDescription& pipeline_stored_description) {
+            return QueueStoredPipeline(pipeline_stored_description);
           })) {
     creation_queue_.FinishWarmUp(blocking, &guest_shader_cache_.translator(),
                                  completion_callback);
@@ -338,8 +338,7 @@ void PipelineCache::InitializeShaderStorage(
 }
 
 const char* PipelineCache::QueueStoredPipeline(
-    const PipelineStoredDescription& pipeline_stored_description,
-    Shader*& vertex_shader_out) {
+    const PipelineStoredDescription& pipeline_stored_description) {
   PipelineDescription pipeline_description =
       pipeline_stored_description.description;
   uint64_t pipeline_description_hash =
@@ -427,7 +426,6 @@ const char* PipelineCache::QueueStoredPipeline(
   // yet, so they publish as they are built.
   new_pipeline->creation_pending.store(true, std::memory_order_relaxed);
   creation_queue_.PushUnordered(new_pipeline);
-  vertex_shader_out = mesa_vertex_shader;
   return nullptr;
 }
 
@@ -528,13 +526,6 @@ uint64_t PipelineCache::GetCurrentSpirvPixelShaderModification(
       normalized_color_mask, apply_polygon_offset_in_shader);
 }
 
-bool PipelineCache::precise_interpolation_supported() const {
-  // Manual barycentric interpolation, only when the device supports
-  // SV_Barycentrics.
-  return cvars::precise_interpolation &&
-         command_processor_.GetD3D12Provider().AreBarycentricsSupported();
-}
-
 std::unique_ptr<SpirvShaderTranslator> PipelineCache::CreateTranslator() const {
   SpirvShaderTranslator::Features spirv_features(/*all=*/true);
   // Pixel (not sample) interlock: maps to D3D12's per-pixel rasterizer-ordered
@@ -543,10 +534,15 @@ std::unique_ptr<SpirvShaderTranslator> PipelineCache::CreateTranslator() const {
   // Manual barycentric interpolation (gl_BaryCoordKHR + PerVertexKHR).
   // Supported by the Mesa spirv-to-dxil backend via SV_Barycentrics +
   // attributeAtVertex.
-  spirv_features.fragment_shader_barycentric = true;
+  spirv_features.fragment_shader_barycentric =
+      command_processor_.GetD3D12Provider().AreBarycentricsSupported();
+  // Each interpolator twice, with the position, 2 clip distance registers,
+  // the point coordinates and the equality mask, in 32 output registers.
+  spirv_features.max_geometry_shader_interpolators = 13;
   spirv_features.signed_zero_inf_nan_preserve_float32 = false;
   spirv_features.denorm_flush_to_zero_float32 = true;
   spirv_features.rounding_mode_rte_float32 = false;
+  spirv_features.fetch_2d_as_3d = true;
   // EDRAM fragment shader interlock (the ROV path) when the render target cache
   // is in its pixel shader interlock path. The Mesa fork lowers the SPIR-V
   // interlock to rasterizer-ordered views. Host render target path otherwise.
@@ -556,8 +552,7 @@ std::unique_ptr<SpirvShaderTranslator> PipelineCache::CreateTranslator() const {
   return std::make_unique<SpirvShaderTranslator>(
       spirv_features, render_target_cache_.msaa_2x_supported(),
       /*native_2x_msaa_no_attachments=*/false, edram_fragment_shader_interlock,
-      precise_interpolation_supported(),
-      render_target_cache_.draw_resolution_scale_x(),
+      precise_interpolation_, render_target_cache_.draw_resolution_scale_x(),
       render_target_cache_.draw_resolution_scale_y());
 }
 
@@ -744,7 +739,8 @@ const std::vector<uint8_t>* PipelineCache::GetGuestMesaGeometryDxil(
       key.user_clip_plane_count, key.user_clip_plane_cull, key.z_clip_distances,
       key.guard_band_clip_distances, key.discard_band_cull_distances,
       key.has_vertex_kill_and, key.has_point_size, key.has_point_coordinates,
-      features.spirv_version, features.denorm_flush_to_zero_float32,
+      key.precise_interpolation, features.spirv_version,
+      features.denorm_flush_to_zero_float32,
       features.signed_zero_inf_nan_preserve_float32,
       features.rounding_mode_rte_float32);
   // Producer clip count, so the isolated GS splits its clip/cull inputs where
@@ -804,12 +800,14 @@ const std::vector<uint8_t>* PipelineCache::GetGuestMesaGeometryDxil(
 
 namespace {
 // Selects the SPIR-V host tessellation vertex and hull shaders (the same
-// sources Vulkan uses), matching CreateD3D12Pipeline's DXIL selection. Returns
-// false for an unsupported mode/domain combination.
+// sources Vulkan uses), matching CreateD3D12Pipeline's DXIL selection, and the
+// hull's input patch size, which its SPIR-V doesn't declare. Returns false for
+// an unsupported mode/domain combination.
 bool GetMesaTessHostSpirv(xenos::TessellationMode tessellation_mode,
                           Shader::HostVertexShaderType host_vertex_shader_type,
                           const uint32_t** out_vs, size_t* out_vs_words,
-                          const uint32_t** out_hs, size_t* out_hs_words) {
+                          const uint32_t** out_hs, size_t* out_hs_words,
+                          uint32_t* out_hs_input_control_points) {
   // Adaptive reads edge factors from the index buffer. Other modes pass
   // indices.
   if (tessellation_mode == xenos::TessellationMode::kAdaptive) {
@@ -823,25 +821,27 @@ bool GetMesaTessHostSpirv(xenos::TessellationMode tessellation_mode,
   }
   const uint32_t* hs = nullptr;
   size_t hs_words = 0;
-  auto set_hs = [&](const auto& arr) {
+  uint32_t hs_input_control_points = 0;
+  auto set_hs = [&](const auto& arr, uint32_t input_control_points) {
     hs = arr;
     hs_words = sizeof(arr) / sizeof(uint32_t);
+    hs_input_control_points = input_control_points;
   };
   using HVS = Shader::HostVertexShaderType;
   switch (tessellation_mode) {
     case xenos::TessellationMode::kDiscrete:
       switch (host_vertex_shader_type) {
         case HVS::kTriangleDomainCPIndexed:
-          set_hs(shaders_spirv::discrete_triangle_3cp_hs);
+          set_hs(shaders_spirv::discrete_triangle_3cp_hs, 3);
           break;
         case HVS::kTriangleDomainPatchIndexed:
-          set_hs(shaders_spirv::discrete_triangle_1cp_hs);
+          set_hs(shaders_spirv::discrete_triangle_1cp_hs, 1);
           break;
         case HVS::kQuadDomainCPIndexed:
-          set_hs(shaders_spirv::discrete_quad_4cp_hs);
+          set_hs(shaders_spirv::discrete_quad_4cp_hs, 4);
           break;
         case HVS::kQuadDomainPatchIndexed:
-          set_hs(shaders_spirv::discrete_quad_1cp_hs);
+          set_hs(shaders_spirv::discrete_quad_1cp_hs, 1);
           break;
         default:
           return false;
@@ -850,16 +850,16 @@ bool GetMesaTessHostSpirv(xenos::TessellationMode tessellation_mode,
     case xenos::TessellationMode::kContinuous:
       switch (host_vertex_shader_type) {
         case HVS::kTriangleDomainCPIndexed:
-          set_hs(shaders_spirv::continuous_triangle_3cp_hs);
+          set_hs(shaders_spirv::continuous_triangle_3cp_hs, 3);
           break;
         case HVS::kTriangleDomainPatchIndexed:
-          set_hs(shaders_spirv::continuous_triangle_1cp_hs);
+          set_hs(shaders_spirv::continuous_triangle_1cp_hs, 1);
           break;
         case HVS::kQuadDomainCPIndexed:
-          set_hs(shaders_spirv::continuous_quad_4cp_hs);
+          set_hs(shaders_spirv::continuous_quad_4cp_hs, 4);
           break;
         case HVS::kQuadDomainPatchIndexed:
-          set_hs(shaders_spirv::continuous_quad_1cp_hs);
+          set_hs(shaders_spirv::continuous_quad_1cp_hs, 1);
           break;
         default:
           return false;
@@ -868,10 +868,10 @@ bool GetMesaTessHostSpirv(xenos::TessellationMode tessellation_mode,
     case xenos::TessellationMode::kAdaptive:
       switch (host_vertex_shader_type) {
         case HVS::kTriangleDomainPatchIndexed:
-          set_hs(shaders_spirv::adaptive_triangle_hs);
+          set_hs(shaders_spirv::adaptive_triangle_hs, 3);
           break;
         case HVS::kQuadDomainPatchIndexed:
-          set_hs(shaders_spirv::adaptive_quad_hs);
+          set_hs(shaders_spirv::adaptive_quad_hs, 4);
           break;
         default:
           return false;
@@ -882,6 +882,7 @@ bool GetMesaTessHostSpirv(xenos::TessellationMode tessellation_mode,
   }
   *out_hs = hs;
   *out_hs_words = hs_words;
+  *out_hs_input_control_points = hs_input_control_points;
   return true;
 }
 }  // namespace
@@ -908,9 +909,10 @@ PipelineCache::ConvertGuestMesaTessellationToDxil(
   size_t vs_words;
   const uint32_t* hs_spirv;
   size_t hs_words;
-  bool host_ok =
-      GetMesaTessHostSpirv(tessellation_mode, host_vertex_shader_type,
-                           &vs_spirv, &vs_words, &hs_spirv, &hs_words);
+  uint32_t hs_input_control_points;
+  bool host_ok = GetMesaTessHostSpirv(
+      tessellation_mode, host_vertex_shader_type, &vs_spirv, &vs_words,
+      &hs_spirv, &hs_words, &hs_input_control_points);
 
   std::vector<std::vector<uint8_t>> dxil;
   if (host_ok) {
@@ -921,8 +923,8 @@ PipelineCache::ConvertGuestMesaTessellationToDxil(
          domain_spirv.size() / sizeof(uint32_t),
          SpirvToDxilCompiler::Stage::kTessellationEvaluation},
     };
-    dxil = SpirvToDxilCompiler::TranslateLinked(stages,
-                                                /*lower_to_bindless=*/true);
+    dxil = SpirvToDxilCompiler::TranslateLinked(
+        stages, /*lower_to_bindless=*/true, hs_input_control_points);
   }
 
   std::lock_guard<std::mutex> lock(mesa_dxil_cache_mutex_);
@@ -1019,13 +1021,9 @@ bool PipelineCache::BuildMesaPipelineDxil(
     }
   }
 
-  if (description.geometry_shader != PipelineGeometryShader::kNone) {
-    GeometryShaderKey gs_key;
-    if (GetGeometryShaderKey(description.geometry_shader,
-                             description.vertex_shader_modification,
-                             description.pixel_shader_modification, gs_key)) {
-      runtime_description.mesa_geometry_dxil = GetGuestMesaGeometryDxil(gs_key);
-    }
+  GeometryShaderKey gs_key;
+  if (GetGeometryShaderKey(description, gs_key)) {
+    runtime_description.mesa_geometry_dxil = GetGuestMesaGeometryDxil(gs_key);
     if (!runtime_description.mesa_geometry_dxil) {
       return false;
     }
@@ -1243,17 +1241,12 @@ bool PipelineCache::ConfigurePipeline(
       }
     }
   }
-  // Built-in geometry shader (point/rect/quad expansion). Produced now on the
-  // main thread so the placeholder pipeline can rasterize the expanded
-  // primitive.
-  if (description.geometry_shader != PipelineGeometryShader::kNone) {
-    GeometryShaderKey gs_key;
-    if (GetGeometryShaderKey(
-            description.geometry_shader, vertex_shader->modification(),
-            pixel_shader ? pixel_shader->modification() : uint64_t(0),
-            gs_key)) {
-      runtime_description.mesa_geometry_dxil = GetGuestMesaGeometryDxil(gs_key);
-    }
+  // Built-in geometry shader (primitive expansion or precise interpolation).
+  // Produced now on the main thread so the placeholder pipeline can rasterize
+  // the expanded primitive.
+  GeometryShaderKey gs_key;
+  if (GetGeometryShaderKey(description, gs_key)) {
+    runtime_description.mesa_geometry_dxil = GetGuestMesaGeometryDxil(gs_key);
     if (!runtime_description.mesa_geometry_dxil) {
       XELOGE(
           "spirv_to_dxil: built-in geometry shader translation failed; "
@@ -1604,6 +1597,10 @@ bool PipelineCache::GetCurrentStateDescription(
   }
   description_out.counting_depth_only =
       uint32_t(edram_rov_used ? viz_survey : zpd_total);
+  description_out.depth_float24_convert =
+      uint32_t(!pixel_shader &&
+               (render_target_cache_.depth_float24_convert_in_pixel_shader() ||
+                render_target_cache_.IsDrawDepthFloat24Converted()));
   if (tessellated && cvars::d3d12_tessellation_wireframe) {
     description_out.fill_mode_wireframe = 1;
   }
@@ -1799,38 +1796,17 @@ bool PipelineCache::GetCurrentStateDescription(
   return true;
 }
 
-bool PipelineCache::GetGeometryShaderKey(
-    PipelineGeometryShader geometry_shader_type,
-    uint64_t vertex_shader_modification_value,
-    uint64_t pixel_shader_modification_value, GeometryShaderKey& key_out) {
-  if (geometry_shader_type == PipelineGeometryShader::kNone) {
-    return false;
-  }
-  SpirvShaderTranslator::Modification vertex_shader_modification(
-      vertex_shader_modification_value);
-  SpirvShaderTranslator::Modification pixel_shader_modification(
-      pixel_shader_modification_value);
-  assert_true(vertex_shader_modification.vertex.interpolator_mask ==
-              pixel_shader_modification.pixel.interpolator_mask);
-  GeometryShaderKey key;
-  key.type = geometry_shader_type;
-  key.interpolator_count =
-      xe::bit_count(vertex_shader_modification.vertex.interpolator_mask);
-  key.user_clip_plane_count =
-      vertex_shader_modification.vertex.user_clip_plane_count;
-  key.user_clip_plane_cull =
-      vertex_shader_modification.vertex.user_clip_plane_cull;
-  key.has_vertex_kill_and = vertex_shader_modification.vertex.vertex_kill_and;
-  key.has_point_size =
-      vertex_shader_modification.vertex.output_point_parameters;
-  key.has_point_coordinates = pixel_shader_modification.pixel.param_gen_point;
-  key.z_clip_distances = vertex_shader_modification.vertex.z_clip_distances;
-  key.guard_band_clip_distances =
-      vertex_shader_modification.vertex.guard_band_clip_distances;
-  key.discard_band_cull_distances =
-      vertex_shader_modification.vertex.discard_band_cull_distances;
-  key_out = key;
-  return true;
+bool PipelineCache::GetGeometryShaderKey(const PipelineDescription& description,
+                                         GeometryShaderKey& key_out) const {
+  // Tessellated, the topology field holds the tessellation mode, which the
+  // guest shader cache doesn't read as lines.
+  return guest_shader_cache_.GetGeometryShaderKey(
+      description.geometry_shader,
+      PipelinePrimitiveTopologyType(
+          description.primitive_topology_type_or_tessellation_mode) ==
+          PipelinePrimitiveTopologyType::kLine,
+      description.vertex_shader_modification,
+      description.pixel_shader_modification, key_out);
 }
 
 void PipelineCache::EnsurePipelineShadersTranslated(
@@ -2065,7 +2041,7 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
     // Coverage still has to be counted.
     const std::vector<uint8_t>* zpd_total_pixel_shader =
         &zpd_total_depth_only_pixel_shader_;
-    if (render_target_cache_.depth_float24_convert_in_pixel_shader() &&
+    if (description.depth_float24_convert &&
         (description.depth_func != xenos::CompareFunction::kAlways ||
          description.depth_write) &&
         description.depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -2079,7 +2055,7 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
     // Guest depth-only draw on the ROV path.
     use_rov_depth_only_pixel_shader();
   } else {
-    if (render_target_cache_.depth_float24_convert_in_pixel_shader() &&
+    if (description.depth_float24_convert &&
         (description.depth_func != xenos::CompareFunction::kAlways ||
          description.depth_write) &&
         description.depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -2101,8 +2077,9 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
 
   // Geometry shader - the guest spirv_to_dxil path supplies a Mesa-built
   // geometry shader that matches the Mesa vertex output signature and root
-  // signature.
-  if (runtime_description.mesa_geometry_dxil) {
+  // signature. The interpreter outputs only the position, which none of them
+  // can take, so its placeholder goes without.
+  if (runtime_description.mesa_geometry_dxil && !as_interpreter) {
     state_desc.GS.pShaderBytecode =
         runtime_description.mesa_geometry_dxil->data();
     state_desc.GS.BytecodeLength =

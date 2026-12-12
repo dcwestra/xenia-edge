@@ -109,6 +109,10 @@ DEFINE_bool(metal_use_heaps, true,
             "Metal");
 DEFINE_int32(metal_heap_min_bytes, 33554432,
              "Minimum heap size (bytes) for Metal heap allocations.", "Metal");
+DEFINE_bool(metal_3d_to_2d_texture, true,
+            "Handle shaders that sample 3D textures as 2D by creating a 2D "
+            "texture from slice 0 of the guest memory.",
+            "Metal");
 
 namespace xe {
 namespace gpu {
@@ -459,10 +463,8 @@ MetalTextureCache::MetalTextureCache(MetalCommandProcessor* command_processor,
                                      MetalSharedMemory& shared_memory,
                                      uint32_t draw_resolution_scale_x,
                                      uint32_t draw_resolution_scale_y)
-    : TextureCache(
-          register_file, shared_memory,
-          command_processor ? &command_processor->trace_writer() : nullptr,
-          draw_resolution_scale_x, draw_resolution_scale_y),
+    : TextureCache(register_file, shared_memory, draw_resolution_scale_x,
+                   draw_resolution_scale_y),
       command_processor_(command_processor) {}
 
 MetalTextureCache::~MetalTextureCache() { Shutdown(); }
@@ -2839,12 +2841,18 @@ uint32_t MetalTextureCache::GetHostFormatSwizzle(TextureKey key) const {
     case xenos::TextureFormat::k_16_16_FLOAT:
     case xenos::TextureFormat::k_DXN:
     case xenos::TextureFormat::k_32_32_FLOAT:
-      return xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG;
+    case xenos::TextureFormat::k_CTX1:
+      return xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG;
 
     case xenos::TextureFormat::k_5_6_5:
     case xenos::TextureFormat::k_10_11_11:
     case xenos::TextureFormat::k_11_11_10:
-      return xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB;
+      return xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR;
+
+    case xenos::TextureFormat::k_6_5_5:
+      // The load shader places guest green in host blue and guest blue in
+      // host green.
+      return XE_GPU_MAKE_TEXTURE_SWIZZLE(R, B, G, R);
 
     case xenos::TextureFormat::k_4_4_4_4:
     case xenos::TextureFormat::k_DXT3A_AS_1_1_1_1:
@@ -3463,7 +3471,7 @@ MTL::Texture* MetalTextureCache::MetalTexture::GetOrCreate3DAs2DView(
   if (!metal_texture_ || key().dimension != xenos::DataDimension::k3D) {
     return nullptr;
   }
-  if (!::cvars::gpu_3d_to_2d_texture) {
+  if (!::cvars::metal_3d_to_2d_texture) {
     return nullptr;
   }
 

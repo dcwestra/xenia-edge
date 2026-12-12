@@ -92,14 +92,6 @@ msgstr "مستوى الصوت(&V)"
 msgid "(unknown title)"
 msgstr "(لعبة غير معروفة)"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:209
-msgid "50Hz"
-msgstr "50Hz"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:210
-msgid "60Hz"
-msgstr "60Hz"
-
 #: src/xenia/ui/game_list_panel_wx.cc:304
 msgid "Achievements"
 msgstr "الإنجازات"
@@ -377,10 +369,6 @@ msgstr "مصر"
 msgid "El Salvador"
 msgstr "السلفادور"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:227
-msgid "Emulated Display Refresh Rate:"
-msgstr "معدل تحديث الشاشة المُحاكاة:"
-
 #: src/xenia/ui/quick_settings_dialog_wx.cc:79
 msgid "Emulator Settings"
 msgstr "إعدادات المحاكي"
@@ -437,10 +425,6 @@ msgstr "تصفية cvars"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:97
 msgid "Finland"
 msgstr "فنلندا"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:199
-msgid "Framerate Limit (0 = unlimited):"
-msgstr "حد معدل الإطارات (0 = غير محدود):"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:99
 msgid "France"
@@ -585,10 +569,6 @@ msgstr "استيراد %zu عنصر جديد"
 #: src/xenia/app/emulator_window.cc:1553
 msgid "Import failed"
 msgstr "فشل الاستيراد"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:305
-msgid "In-Process Title Relaunch:"
-msgstr "إعادة تشغيل اللعبة في نفس العملية:"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:111
 msgid "India"
@@ -817,10 +797,6 @@ msgstr "كتم الصوت"
 #: src/xenia/ui/install_progress_dialog_wx.cc:172
 msgid "Name: %s"
 msgstr "الاسم: %s"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:175
-msgid "Native"
-msgstr "أصلي"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:139
 msgid "Netherlands"
@@ -1202,13 +1178,13 @@ msgstr "مستوى الاشتراك:"
 msgid "Successfully installed %d package(s)."
 msgstr "تم تثبيت %d حزمة بنجاح."
 
-#: src/xenia/ui/game_list_panel_wx.cc:608
+#: src/xenia/ui/game_list_panel_wx.cc:522
 msgid ""
 "Supported Files|*;*.iso;*.xex;*.zar|Disc Image (*.iso)|*.iso|Disc Archive (*."
-"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files (*.*)|*.*"
+"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files|*"
 msgstr ""
 "الملفات المدعومة|*;*.iso;*.xex;*.zar|صورة قرص (*.iso)|*.iso|أرشيف قرص (*."
-"zar)|*.zar|ملف Xbox تنفيذي (*.xex)|*.xex|جميع الملفات (*.*)|*.*"
+"zar)|*.zar|ملف Xbox تنفيذي (*.xex)|*.xex|جميع الملفات|*"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:155
 msgid "Sweden"
@@ -1275,10 +1251,6 @@ msgstr "النوع: %s"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:167
 msgid "Ukraine"
 msgstr "أوكرانيا"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:207
-msgid "Uncapped"
-msgstr "غير محدود"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:185
 msgid "Underground"
@@ -1471,10 +1443,6 @@ msgstr "%s ليس حزمة محتوى."
 msgid "(%zu discs)"
 msgstr "(عدد الأقراص: %zu)"
 
-#: src/xenia/ui/game_info_panel_wx.cc:656
-msgid "All Files (*.*)|*.*"
-msgstr "كل الملفات (*.*)|*.*"
-
 #: src/xenia/app/emulator_window.cc:439
 msgid "BSD 3-Clause License"
 msgstr "رخصة BSD 3-Clause"
@@ -1564,10 +1532,6 @@ msgstr "لا توجد تصحيحات مرفقة لهذه اللعبة."
 #: src/xenia/ui/game_info_panel_wx.cc:361
 msgid "No profile is signed in."
 msgstr "لا يوجد ملف تعريف مسجّل الدخول."
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:331
-msgid "Not supported on macOS"
-msgstr "غير مدعوم على macOS"
 
 #: src/xenia/ui/game_info_panel_wx.cc:607
 msgid "Nothing installed."
@@ -1959,3 +1923,56 @@ msgstr "البحث عن تحديثات"
 #: src/xenia/ui/title_update_dialog_wx.cc:253
 msgid "Download"
 msgstr "تنزيل"
+
+#: src/xenia/app/emulator_window.cc:1323
+msgid "&Live sessions..."
+msgstr "جلسات Live(&L)…"
+
+#: src/xenia/ui/game_info_panel_wx.cc:500
+#: src/xenia/ui/game_list_panel_wx.cc:97
+msgid "Players Online"
+msgstr "اللاعبون المتصلون"
+
+#: src/xenia/ui/game_info_panel_wx.cc:503
+msgid "Online Sessions"
+msgstr "الجلسات عبر الإنترنت"
+
+#: src/xenia/ui/game_info_panel_wx.cc:521
+msgid "Peak Players Seen"
+msgstr "أعلى عدد لاعبين شوهد"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:235
+msgid "Network"
+msgstr "الشبكة"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:242
+msgid "Network Mode:"
+msgstr "وضع الشبكة:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:332
+msgid "Console Language:"
+msgstr "لغة وحدة التحكم:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:338
+msgid "Console Country:"
+msgstr "دولة وحدة التحكم:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:186
+msgid "Native (720p)"
+msgstr "أصلي (720p)"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:353
+msgid "Shows frames in step with the display's refresh, so they don't tear. Turning VSync off can lower latency, and allows variable refresh rate."
+msgstr "يعرض الإطارات بالتزامن مع تحديث الشاشة، فلا تتمزق الصورة. إيقاف التزامن العمودي قد يقلل زمن الاستجابة، ويسمح بمعدل تحديث متغير."
+
+#: src/xenia/app/emulator_window.cc:3033
+msgid "Xbox Live: Connected"
+msgstr "Xbox Live: متصل"
+
+#: src/xenia/app/emulator_window.cc:3035
+msgid "Xbox Live: Not connected"
+msgstr "Xbox Live: غير متصل"
+
+#: src/xenia/app/emulator_window.cc:3031
+msgid "Xbox Live: Not enabled"
+msgstr "Xbox Live: غير مُمكَّن"

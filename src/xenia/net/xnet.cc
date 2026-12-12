@@ -7,7 +7,7 @@
  ******************************************************************************
  */
 
-#include "xenia/net/system_link.h"
+#include "xenia/net/xnet.h"
 
 #include <algorithm>
 #include <chrono>
@@ -41,9 +41,10 @@ using secure::Kind;
 using secure::Packet;
 
 // XNADDR is ina, inaOnline, wPortOnline, abEnet[6], abOnline[20].
+constexpr size_t kInaOnlineOffset = 4, kPortOnlineOffset = 8;
 constexpr size_t kEnetOffset = 10;
-// SGADDR.platform_type within abOnline.
-constexpr size_t kPlatformOffset = 32;
+// SGADDR.qwXboxID, little endian, and SGADDR.platform_type within abOnline.
+constexpr size_t kMachineIdOffset = 24, kPlatformOffset = 32;
 constexpr uint8_t kXbox360Platform = 1;
 
 constexpr size_t kKeyLimit = 8, kPeerLimit = 32;
@@ -73,10 +74,15 @@ constexpr uint64_t kOrphanMs = 60000;
 // Rounds of segments a console sends itself in one go, each answering the
 // last.
 constexpr unsigned kLoopbackRounds = 64;
+// Instances answer each other far sooner than consoles across the internet
+// did, so a SYN can beat the listen its peer sent it for. One for a port
+// nobody listens on waits this long for a listener before it is refused.
+constexpr uint64_t kSynHoldMs = 250;
+constexpr size_t kHeldSynLimit = 64;
 
 uint64_t Now() { return Clock::QueryHostUptimeMillis(); }
 
-// Stands in for the transport once the System Link is gone.
+// Stands in for the transport once XNet is gone.
 class ClosedTransport final : public secure::PacketTransport {
  public:
   secure::Mac identity() const override { return {}; }
@@ -94,6 +100,11 @@ uint32_t Ina(const Address& address) {
          uint32_t(address[2]) << 8 | address[3];
 }
 
+uint32_t InaOnline(const Address& address) {
+  return uint32_t(address[4]) << 24 | uint32_t(address[5]) << 16 |
+         uint32_t(address[6]) << 8 | address[7];
+}
+
 secure::Mac Enet(const Address& address) {
   secure::Mac mac;
   std::copy_n(address.begin() + kEnetOffset, mac.size(), mac.begin());
@@ -105,10 +116,12 @@ std::string MacText(const secure::Mac& mac) {
                      mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-// System Link keys carry their type in the top three bits. Online peer keys
-// share the registry but never get an association.
+// Keys carry their type in the top three bits. Title server keys share the
+// registry but never get an association.
 bool ValidKeyId(const KeyId& id, bool cross_platform) {
-  return secure::SystemLinkKeyId(id, cross_platform) || (id[0] & 0xF0) == 0x80;
+  return secure::SystemLinkKeyId(id, cross_platform) ||
+         secure::OnlineKeyId(id) ||
+         (id[0] & 0xE0) == secure::kTitleServerKeyType;
 }
 
 struct Datagram {
@@ -182,7 +195,7 @@ struct Readiness {
   bool operator==(const Readiness&) const = default;
 };
 
-// A guest TCP socket, guarded by the System Link's mutex.
+// A guest TCP socket, guarded by XNet's mutex.
 struct StreamState {
   uint16_t port = 0;
   // Holds |port| rather than sharing a listening stream's.
@@ -295,6 +308,16 @@ void StoreSocketOptionValue(void* optval, uint32_t& optlen, uint32_t value) {
   optlen = 4;
 }
 
+QosResult QosAnswer(const QosListening* listening) {
+  QosResult result;
+  if (listening) {
+    result.contacted = true;
+    result.disabled = !listening->enabled;
+    result.data = listening->data;
+  }
+  return result;
+}
+
 StartupParams NormalizeStartupParams(std::span<const uint8_t> params) {
   constexpr StartupParams kDefaults{0, 0, 8, 32, 16, 16, 8, 32, 64, 2, 3, 8, 2};
   constexpr StartupParams kMinimums{0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
@@ -317,11 +340,7 @@ StartupParams NormalizeStartupParams(std::span<const uint8_t> params) {
   return result;
 }
 
-struct SystemLink::State {
-  struct QosListen {
-    bool enabled = false;
-    std::vector<uint8_t> data;
-  };
+struct XNet::State {
   // A lookup target still waiting for its host to answer.
   struct QosProbing {
     size_t target = 0;
@@ -347,6 +366,7 @@ struct SystemLink::State {
   std::optional<secure::CrossPlatform> cross_platform;
   uint16_t system_link_port = secure::kSystemLinkPort;
   std::map<KeyId, Key> keys;
+  bool online = false;
   std::map<uint32_t, Peer> peers;
   uint32_t next_address = 1;
   Associations associations;
@@ -359,10 +379,20 @@ struct SystemLink::State {
   std::vector<std::shared_ptr<StreamState>> streams;
   // Segments this console sent itself.
   std::vector<Packet> looped;
-  std::map<KeyId, QosListen> qos_listens;
+  // SYNs waiting for their port to listen, oldest first.
+  struct HeldSyn {
+    Route route;
+    uint32_t source = 0;
+    Packet packet;
+    uint64_t until = 0;
+  };
+  std::vector<HeldSyn> held_syns;
+  std::map<KeyId, QosListening> qos_listens;
   std::map<uint32_t, QosLookup> qos_lookups;
   std::map<QosPair, std::chrono::steady_clock::time_point> qos_pairs;
-  std::vector<secure::Frame> qos_outbound;
+  // What QoS and the services send outside any association.
+  std::vector<secure::Frame> outbound;
+  std::vector<std::shared_ptr<XNetService>> services;
   // Frames of a guest with its own network stack.
   std::function<void(std::span<const uint8_t>)> frame_receiver;
   std::vector<std::vector<uint8_t>> frames_out;
@@ -377,24 +407,33 @@ struct SystemLink::State {
         identity(config.identity),
         broadcast_auth(config.broadcast.authentication),
         cross_platform(config.cross_platform),
-        associations(WithCredential(std::move(config), keys)) {
+        associations(WithCredential(std::move(config), *this)) {
     worker = std::jthread([this](std::stop_token stop) { Run(stop); });
   }
 
   // Associations only ask for a credential with mutex held.
   static AssociationConfig WithCredential(AssociationConfig config,
-                                          const std::map<KeyId, Key>& keys) {
-    config.credential = [&keys](const KeyId& id) -> std::optional<Key> {
-      auto found = keys.find(id);
-      return found != keys.end() ? std::optional(found->second) : std::nullopt;
+                                          const State& state) {
+    config.credential = [&state](const KeyId& id) {
+      return state.Credential(id);
     };
     return config;
+  }
+
+  // The key of |id| while it may cross the LAN.
+  std::optional<Key> Credential(const KeyId& id) const {
+    if (!secure::SystemLinkKeyId(id, cross_platform.has_value()) &&
+        !(secure::OnlineKeyId(id) && online)) {
+      return std::nullopt;
+    }
+    auto found = keys.find(id);
+    return found != keys.end() ? std::optional(found->second) : std::nullopt;
   }
 
   // Only this thread sends and receives on the transport so calls that queue
   // frames wake it.
   void Run(std::stop_token stop) {
-    threading::set_name("XNet System Link");
+    threading::set_name("XNet");
     while (!stop.stop_requested()) {
       std::vector<uint8_t> wire;
       const bool arrived = transport->Receive(wire, 25);
@@ -417,41 +456,45 @@ struct SystemLink::State {
         std::lock_guard lock(mutex);
         addressing = cross_platform;
         if (!transport->healthy()) {
-          XELOGE("System Link packet transport lost");
+          XELOGE("XNet packet transport lost");
           associations.Reset();
           peers.clear();
           CloseInboxes(kWsaNetworkDown);
           FailStreams(kWsaNetworkDown);
           FinishQos();
+          for (const auto& service : services) {
+            service->Stop();
+          }
           return;
         }
         if (received) {
           if (auto frame = secure::DecodeFrame(wire, addressing)) {
-            if (!ReceiveQos(*frame)) {
+            if (!ReceiveQos(*frame) && !ReceiveService(*frame)) {
               associations.Receive(*frame, Now());
             }
           }
         }
         associations.Tick(Now());
         TickQos(Now());
+        TickServices();
         Deliver();
         TickStreams(Now());
         outbound = associations.TakeOutbound();
-        std::move(qos_outbound.begin(), qos_outbound.end(),
+        std::move(this->outbound.begin(), this->outbound.end(),
                   std::back_inserter(outbound));
-        qos_outbound.clear();
+        this->outbound.clear();
         frames = std::exchange(frames_out, {});
       }
       for (const auto& frame : outbound) {
         if (auto encoded = secure::EncodeFrame(frame, addressing)) {
           if (transport->Send(*encoded) != static_cast<int>(encoded->size())) {
-            XELOGE("System Link packet transmission failed");
+            XELOGE("XNet packet transmission failed");
           }
         }
       }
       for (const auto& frame : frames) {
         if (transport->Send(frame) != static_cast<int>(frame.size())) {
-          XELOGE("System Link packet transmission failed");
+          XELOGE("XNet packet transmission failed");
         }
       }
     }
@@ -469,7 +512,7 @@ struct SystemLink::State {
                     [&](const auto& entry) { return entry.second == hash; })) {
       if (!reported_repeat) {
         reported_repeat = true;
-        XELOGI("System Link: dropping copies of frames that arrived twice");
+        XELOGI("XNet: dropping copies of frames that arrived twice");
       }
       return true;
     }
@@ -506,14 +549,14 @@ struct SystemLink::State {
 
   void QosProbed(const secure::Frame& frame, const secure::QosHeader& header) {
     auto listen = qos_listens.find(header.id);
-    auto key = keys.find(header.id);
-    if (listen == qos_listens.end() || key == keys.end()) {
+    const auto key = Credential(header.id);
+    if (listen == qos_listens.end() || !key) {
       return;
     }
     const auto registration =
-        secure::DeriveRegistration(broadcast_auth, header.id, key->second);
+        secure::DeriveRegistration(broadcast_auth, header.id, *key);
     const auto probe = secure::DecodeQosProbe(registration, frame.payload);
-    // System Link probes name the host by its MAC.
+    // Probes name the host by its MAC.
     if (!probe || Enet(probe->address) != Enet(identity)) {
       return;
     }
@@ -529,7 +572,7 @@ struct SystemLink::State {
       }
       reply.data = listen->second.data;
       SendQos(frame.source, registration, reply);
-      XELOGD("System Link QoS: sent {} bytes to {}", reply.data.size(),
+      XELOGD("XNet QoS: sent {} bytes to {}", reply.data.size(),
              MacText(frame.source));
       return;
     }
@@ -565,15 +608,15 @@ struct SystemLink::State {
     reply.delay = 0;
     reply.gap = gap;
     SendQos(frame.source, registration, reply);
-    XELOGD("System Link QoS: timed probes from {}, {} us apart",
-           MacText(frame.source), gap);
+    XELOGD("XNet QoS: timed probes from {}, {} us apart", MacText(frame.source),
+           gap);
   }
 
   void SendQos(const secure::Mac& destination,
                const secure::RegistrationKeys& registration,
                const secure::QosReply& reply) {
     if (auto payload = secure::EncodeQosReply(registration, reply)) {
-      qos_outbound.push_back(
+      outbound.push_back(
           {Machine(identity), destination, false, std::move(*payload)});
     }
   }
@@ -603,9 +646,8 @@ struct SystemLink::State {
       result.contacted = true;
       result.disabled = reply->flags & secure::kQosReplyDisabled;
       result.data = std::move(reply->data);
-      XELOGD("System Link QoS: {} answered with {} bytes{}",
-             MacText(frame.source), result.data.size(),
-             result.disabled ? ", not listening" : "");
+      XELOGD("XNet QoS: {} answered with {} bytes{}", MacText(frame.source),
+             result.data.size(), result.disabled ? ", not listening" : "");
       const size_t index = target->target;
       probing.erase(target);
       lookup->second.done(index, result);
@@ -625,8 +667,7 @@ struct SystemLink::State {
           continue;
         }
         if (target->attempts == kQosAttempts) {
-          XELOGD("System Link QoS: no answer from {}",
-                 MacText(Enet(target->address)));
+          XELOGD("XNet QoS: no answer from {}", MacText(Enet(target->address)));
           const size_t index = target->target;
           target = probing.erase(target);
           lookup->second.done(index, {});
@@ -639,9 +680,8 @@ struct SystemLink::State {
         probe.flags = secure::kQosProbeDataRequest;
         probe.id = target->id;
         probe.address = target->address;
-        qos_outbound.push_back({Machine(identity), Machine(target->address),
-                                false,
-                                secure::EncodeQosProbe(target->keys, probe)});
+        outbound.push_back({Machine(identity), Machine(target->address), false,
+                            secure::EncodeQosProbe(target->keys, probe)});
         target->next_ms = now + kQosRetryMs;
         ++target;
       }
@@ -650,6 +690,31 @@ struct SystemLink::State {
   }
 
   // Ends every lookup without an answer.
+  // Moves what |old_id| carries to |new_id|, whose credential is in place.
+  // A QoS listener of |new_id| stays over one of |old_id|.
+  void MoveKey(const KeyId& old_id, const KeyId& new_id) {
+    if (auto listen = qos_listens.extract(old_id)) {
+      listen.key() = new_id;
+      qos_listens.insert(std::move(listen));
+    }
+    associations.ReplaceKey(old_id, new_id);
+    for (auto& [secure, peer] : peers) {
+      if (peer.key_id == old_id) {
+        peer.key_id = new_id;
+      }
+    }
+    for (auto& stream : streams) {
+      if (stream->route.id == old_id) {
+        stream->route.id = new_id;
+      }
+    }
+    for (auto& held : held_syns) {
+      if (held.route.id == old_id) {
+        held.route.id = new_id;
+      }
+    }
+  }
+
   void FinishQos() {
     auto lookups = std::move(qos_lookups);
     qos_lookups.clear();
@@ -660,15 +725,33 @@ struct SystemLink::State {
     }
   }
 
-  QosResult LocalQos(const KeyId& id) const {
-    QosResult result;
-    auto listen = qos_listens.find(id);
-    if (listen != qos_listens.end()) {
-      result.contacted = true;
-      result.disabled = !listen->second.enabled;
-      result.data = listen->second.data;
+  XNetService::Context ServiceContext() {
+    return {.machine = Machine(identity),
+            .online = online,
+            .now_ms = Now(),
+            .outbound = outbound,
+            .qos_listens = qos_listens,
+            .transport = *transport};
+  }
+
+  // Records of the services travel outside any association too.
+  bool ReceiveService(const secure::Frame& frame) {
+    const auto context = ServiceContext();
+    return std::ranges::any_of(services, [&](const auto& service) {
+      return service->Receive(context, frame);
+    });
+  }
+
+  void TickServices() {
+    const auto context = ServiceContext();
+    for (const auto& service : services) {
+      service->Tick(context);
     }
-    return result;
+  }
+
+  QosResult LocalQos(const KeyId& id) const {
+    auto listen = qos_listens.find(id);
+    return QosAnswer(listen != qos_listens.end() ? &listen->second : nullptr);
   }
 
   // Peers are one per MAC and key like xam's associations.
@@ -692,6 +775,17 @@ struct SystemLink::State {
     if (!keys.contains(id) || Enet(address) == secure::Mac{} || !ina ||
         ina == kBroadcast) {
       return kWsaInvalid;
+    }
+    if (secure::OnlineKeyId(id)) {
+      if (!InaOnline(address)) {
+        return kWsaInvalid;
+      }
+      if (!online) {
+        return kWsaAddressNotAvailable;
+      }
+    } else if (!secure::SystemLinkKeyId(id, cross_platform.has_value())) {
+      // Title server keys never get an association.
+      return kWsaNoMore;
     }
     auto found =
         std::find_if(peers.begin(), peers.end(), [&](const auto& entry) {
@@ -789,7 +883,7 @@ struct SystemLink::State {
       }
       if (!discovery) {
         XELOGD(
-            "System Link datagram received: vdp={}, encrypted={}, clear={}, "
+            "XNet datagram received: vdp={}, encrypted={}, clear={}, "
             "source port={}, destination port={}",
             event.packet.kind == Kind::Vdp, event.packet.encrypted.size(),
             event.packet.clear.size(), event.packet.source_port,
@@ -870,9 +964,10 @@ struct SystemLink::State {
   }
 
   // Hands a segment from |route| to its connection, or to a listening stream
-  // when it opens one.
+  // when it opens one. A SYN for a port nobody listens on is held when
+  // |hold| is set.
   void TcpInput(const Route& route, uint32_t source, const Packet& packet,
-                uint64_t now) {
+                uint64_t now, bool hold = true) {
     auto segment = tcp::FromPacket(packet);
     if (!segment) {
       return;
@@ -916,9 +1011,13 @@ struct SystemLink::State {
         streams.push_back(std::move(stream));
         return;
       }
+      if (hold && held_syns.size() < kHeldSynLimit) {
+        held_syns.push_back({route, source, packet, now + kSynHoldMs});
+        return;
+      }
     }
     if (auto reset = tcp::Refusal(*segment)) {
-      XELOGD("System Link TCP: refused a segment for port {}",
+      XELOGD("XNet TCP: refused a segment for port {}",
              packet.destination_port);
       SendSegment(route, *reset, packet.destination_port, packet.source_port,
                   now);
@@ -954,17 +1053,17 @@ struct SystemLink::State {
                            stream.remote_port);
       };
       if (now.connected && !before.connected) {
-        XELOGI("System Link TCP: port {} connected to {}", stream.port, peer());
+        XELOGI("XNet TCP: port {} connected to {}", stream.port, peer());
       } else if (now.failed && !before.failed) {
-        XELOGI("System Link TCP: port {} failed to connect to {}, error {}",
+        XELOGI("XNet TCP: port {} failed to connect to {}, error {}",
                stream.port, peer(),
                stream.error ? stream.error
                             : FailureError(stream.connection->failure()));
       }
       if (now.ended && !before.ended) {
         XELOGI(
-            "System Link TCP: connection from port {} to {} ended{}",
-            stream.port, peer(),
+            "XNet TCP: connection from port {} to {} ended{}", stream.port,
+            peer(),
             stream.connection->failure() == tcp::Failure::None && !stream.error
                 ? ""
                 : " abnormally");
@@ -1036,6 +1135,22 @@ struct SystemLink::State {
         stream->connection->Tick(now);
       }
     }
+    // Held SYNs go to ports that listen now, or are refused once they waited
+    // long enough.
+    for (auto held = held_syns.begin(); held != held_syns.end();) {
+      const uint16_t port = held->packet.destination_port;
+      const bool listening =
+          std::ranges::any_of(streams, [&](const auto& stream) {
+            return stream->listening && stream->port == port;
+          });
+      if (!listening && now < held->until) {
+        ++held;
+        continue;
+      }
+      const HeldSyn syn = std::move(*held);
+      held = held_syns.erase(held);
+      TcpInput(syn.route, syn.source, syn.packet, now, false);
+    }
     FlushStreams(now);
   }
 
@@ -1049,6 +1164,7 @@ struct SystemLink::State {
     }
     stream_ports.clear();
     looped.clear();
+    held_syns.clear();
     for (auto& stream : failed) {
       if (stream->connection) {
         stream->connection->Abort();
@@ -1065,7 +1181,7 @@ struct SystemLink::State {
   }
 };
 
-class SystemLink::Port final : public SystemLinkPort {
+class XNet::Port final : public XNetPort {
  public:
   Port(std::shared_ptr<State> state, std::shared_ptr<Inbox> inbox,
        uint16_t port, bool vdp)
@@ -1155,7 +1271,7 @@ class SystemLink::Port final : public SystemLinkPort {
                                          std::move(packet), Now());
       }
       XELOGD(
-          "System Link datagram sent: vdp={}, bytes={}, source port={}, "
+          "XNet datagram sent: vdp={}, bytes={}, source port={}, "
           "destination port={}, accepted={}",
           vdp_, bytes.size(), port_, destination.port, sent);
     }
@@ -1204,7 +1320,7 @@ class SystemLink::Port final : public SystemLinkPort {
   bool vdp_;
 };
 
-class SystemLink::Stream final : public SystemLinkStream {
+class XNet::Stream final : public XNetStream {
  public:
   Stream(std::shared_ptr<State> state, std::shared_ptr<StreamState> stream)
       : state_(std::move(state)), stream_(std::move(stream)) {}
@@ -1256,8 +1372,8 @@ class SystemLink::Stream final : public SystemLinkStream {
     return 0;
   }
 
-  std::unique_ptr<SystemLinkStream> Accept(Endpoint& peer, uint32_t wait_ms,
-                                           uint32_t& error) override {
+  std::unique_ptr<XNetStream> Accept(Endpoint& peer, uint32_t wait_ms,
+                                     uint32_t& error) override {
     std::unique_lock lock(state_->mutex);
     const auto deadline = Deadline(wait_ms);
     while (true) {
@@ -1317,7 +1433,7 @@ class SystemLink::Stream final : public SystemLinkStream {
           return error;
         }
       }
-      XELOGI("System Link TCP: port {} connecting to {:08X}:{}", stream_->port,
+      XELOGI("XNet TCP: port {} connecting to {:08X}:{}", stream_->port,
              destination.address, destination.port);
       // A socket closed earlier may still be finishing a connection on these
       // ports, which this one replaces.
@@ -1572,9 +1688,8 @@ class SystemLink::Stream final : public SystemLinkStream {
   std::shared_ptr<StreamState> stream_;
 };
 
-SystemLink::SystemLink(uint32_t address,
-                       std::shared_ptr<secure::PacketTransport> transport,
-                       AssociationConfig association) {
+XNet::XNet(uint32_t address, std::shared_ptr<secure::PacketTransport> transport,
+           AssociationConfig association) {
   for (size_t i = 0; i < 4; ++i) {
     identity_[i] = uint8_t(address >> (24 - 8 * i));
   }
@@ -1582,7 +1697,20 @@ SystemLink::SystemLink(uint32_t address,
   std::copy(mac.begin(), mac.end(), identity_.begin() + kEnetOffset);
   // Offline, but SGADDR still names the console platform.
   identity_[kPlatformOffset] = kXbox360Platform;
+  // Online peers meet on this LAN so inaOnline repeats ina.
+  online_identity_ = identity_;
+  std::copy_n(identity_.begin(), 4,
+              online_identity_.begin() + kInaOnlineOffset);
+  online_identity_[kPortOnlineOffset] = uint8_t(secure::kSystemLinkPort >> 8);
+  online_identity_[kPortOnlineOffset + 1] = uint8_t(secure::kSystemLinkPort);
+  const uint64_t machine_id = MachineId(identity_);
+  for (size_t i = 0; i < 8; ++i) {
+    online_identity_[kMachineIdOffset + i] = uint8_t(machine_id >> (8 * i));
+  }
   association.identity = identity_;
+  association.online_identity = online_identity_;
+  broadcast_ = association.broadcast;
+  mtu_ = association.mtu;
   if (association.cross_platform) {
     association.cross_platform->address = address;
   }
@@ -1590,7 +1718,7 @@ SystemLink::SystemLink(uint32_t address,
       std::make_shared<State>(std::move(transport), std::move(association));
 }
 
-SystemLink::~SystemLink() {
+XNet::~XNet() {
   // Bound ports keep the state alive, but nothing may run it any more.
   state_->worker.request_stop();
   state_->transport->Wake();
@@ -1598,9 +1726,11 @@ SystemLink::~SystemLink() {
   std::shared_ptr<secure::PacketTransport> transport;
   std::function<void(std::span<const uint8_t>)> receiver;
   {
-    // Lookups end without writing results once the System Link is gone.
+    // Lookups end and services go without writing results once XNet is
+    // gone.
     std::lock_guard lock(state_->mutex);
     state_->qos_lookups.clear();
+    state_->services.clear();
     // The transport closes and the frame receiver goes even while ports and
     // streams keep the state alive.
     transport =
@@ -1610,7 +1740,7 @@ SystemLink::~SystemLink() {
   Reset();
 }
 
-uint64_t SystemLink::MachineId(const Address& address) {
+uint64_t XNet::MachineId(const Address& address) {
   uint64_t id = 0;
   for (size_t i = 0; i < 6; ++i) {
     id = (id << 8) | address[kEnetOffset + i];
@@ -1618,14 +1748,63 @@ uint64_t SystemLink::MachineId(const Address& address) {
   return 0xFA00000000000000ull | id;
 }
 
-void SystemLink::CreateKey(KeyId& id, Key& key, bool cross_platform) {
+void XNet::CreateSystemLinkKey(KeyId& id, Key& key, bool cross_platform) {
   Random(id);
   // XNKID_SYSTEM_LINK.
   id[0] = (id[0] & 0x0F) | secure::SystemLinkKeyType(cross_platform);
   Random(key);
 }
 
-uint32_t SystemLink::RegisterKey(const KeyId& id, const Key& key) {
+void XNet::CreateOnlineKey(KeyId& id, Key& key) {
+  Random(id);
+  id[0] = (id[0] & 0x0F) | secure::kOnlinePeerKeyType;
+  Random(key);
+}
+
+bool XNet::SetOnline(bool online) {
+  std::lock_guard lock(state_->mutex);
+  if (state_->online == online) {
+    return false;
+  }
+  state_->online = online;
+  state_->associations.SetOnline(online);
+  if (online) {
+    return true;
+  }
+  for (auto lookup = state_->qos_lookups.begin();
+       lookup != state_->qos_lookups.end();) {
+    auto& probing = lookup->second.probing;
+    for (auto target = probing.begin(); target != probing.end();) {
+      if (!secure::OnlineKeyId(target->id)) {
+        ++target;
+        continue;
+      }
+      const size_t index = target->target;
+      target = probing.erase(target);
+      lookup->second.done(index, {});
+    }
+    lookup =
+        probing.empty() ? state_->qos_lookups.erase(lookup) : std::next(lookup);
+  }
+  for (const auto& [id, key] : state_->keys) {
+    if (secure::OnlineKeyId(id)) {
+      state_->associations.Unregister(id, Now());
+    }
+  }
+  state_->transport->Wake();
+  state_->Deliver();
+  std::erase_if(state_->peers, [](const auto& entry) {
+    return secure::OnlineKeyId(entry.second.key_id);
+  });
+  return true;
+}
+
+bool XNet::online() const {
+  std::lock_guard lock(state_->mutex);
+  return state_->online;
+}
+
+uint32_t XNet::RegisterKey(const KeyId& id, const Key& key) {
   std::lock_guard lock(state_->mutex);
   if (!ValidKeyId(id, state_->cross_platform.has_value())) {
     return kWsaInvalid;
@@ -1637,13 +1816,19 @@ uint32_t SystemLink::RegisterKey(const KeyId& id, const Key& key) {
     return kWsaNoBuffers;
   }
   state_->keys.emplace(id, key);
+  if (secure::OnlineKeyId(id)) {
+    state_->transport->JoinSession(id, key);
+  }
   return 0;
 }
 
-uint32_t SystemLink::UnregisterKey(const KeyId& id) {
+uint32_t XNet::UnregisterKey(const KeyId& id) {
   std::lock_guard lock(state_->mutex);
   if (!state_->keys.erase(id)) {
     return kWsaInvalid;
+  }
+  if (secure::OnlineKeyId(id)) {
+    state_->transport->LeaveSession(id);
   }
   state_->qos_listens.erase(id);
   // Retiring the associations also drops the datagrams they queued.
@@ -1655,7 +1840,45 @@ uint32_t SystemLink::UnregisterKey(const KeyId& id) {
   return 0;
 }
 
-bool SystemLink::GetKey(const KeyId& id, Key& key) const {
+uint32_t XNet::ReplaceKey(const KeyId& old_id, const KeyId& new_id,
+                          const Key& new_key) {
+  std::lock_guard lock(state_->mutex);
+  auto& keys = state_->keys;
+  auto found = keys.find(old_id);
+  if (found == keys.end() ||
+      !ValidKeyId(new_id, state_->cross_platform.has_value())) {
+    return kWsaInvalid;
+  }
+  if (keys.contains(new_id)) {
+    return kWsaAlready;
+  }
+  keys.erase(found);
+  keys.emplace(new_id, new_key);
+  state_->MoveKey(old_id, new_id);
+  if (secure::OnlineKeyId(old_id)) {
+    state_->transport->LeaveSession(old_id);
+  }
+  if (secure::OnlineKeyId(new_id)) {
+    state_->transport->JoinSession(new_id, new_key);
+  }
+  return 0;
+}
+
+uint32_t XNet::ReplaceKey(const KeyId& old_id, const KeyId& new_id) {
+  std::lock_guard lock(state_->mutex);
+  auto& keys = state_->keys;
+  if (old_id == new_id || !keys.contains(old_id) || !keys.contains(new_id)) {
+    return kWsaInvalid;
+  }
+  keys.erase(old_id);
+  state_->MoveKey(old_id, new_id);
+  if (secure::OnlineKeyId(old_id)) {
+    state_->transport->LeaveSession(old_id);
+  }
+  return 0;
+}
+
+bool XNet::GetKey(const KeyId& id, Key& key) const {
   key = {};
   std::lock_guard lock(state_->mutex);
   auto found = state_->keys.find(id);
@@ -1666,21 +1889,19 @@ bool SystemLink::GetKey(const KeyId& id, Key& key) const {
   return true;
 }
 
-uint32_t SystemLink::Map(const Address& address, const KeyId& id,
-                         uint32_t& secure) {
+uint32_t XNet::Map(const Address& address, const KeyId& id, uint32_t& secure) {
   std::lock_guard lock(state_->mutex);
   return state_->Map(address, id, secure);
 }
 
-uint32_t SystemLink::Reverse(uint32_t secure, Address& address,
-                             KeyId& id) const {
+uint32_t XNet::Reverse(uint32_t secure, Address& address, KeyId& id) const {
   address = {};
   id = {};
+  std::lock_guard lock(state_->mutex);
   if (secure == kLoopback) {
-    address = state_->identity;
+    address = state_->online ? online_identity_ : identity_;
     return 0;
   }
-  std::lock_guard lock(state_->mutex);
   auto found = state_->peers.find(secure);
   if (found == state_->peers.end()) {
     return kWsaInvalid;
@@ -1690,7 +1911,7 @@ uint32_t SystemLink::Reverse(uint32_t secure, Address& address,
   return 0;
 }
 
-uint32_t SystemLink::Unmap(uint32_t secure) {
+uint32_t XNet::Unmap(uint32_t secure) {
   std::lock_guard lock(state_->mutex);
   auto found = state_->peers.find(secure);
   if (found == state_->peers.end()) {
@@ -1706,7 +1927,7 @@ uint32_t SystemLink::Unmap(uint32_t secure) {
   return 0;
 }
 
-uint32_t SystemLink::Connect(uint32_t secure) {
+uint32_t XNet::Connect(uint32_t secure) {
   std::lock_guard lock(state_->mutex);
   auto found = state_->peers.find(secure);
   if (found == state_->peers.end()) {
@@ -1723,7 +1944,7 @@ uint32_t SystemLink::Connect(uint32_t secure) {
   return 0;
 }
 
-uint32_t SystemLink::ConnectStatus(uint32_t secure) const {
+uint32_t XNet::ConnectStatus(uint32_t secure) const {
   std::lock_guard lock(state_->mutex);
   auto found = state_->peers.find(secure);
   // Only a mapped peer on a live LAN has a status. Every other address reads
@@ -1735,7 +1956,7 @@ uint32_t SystemLink::ConnectStatus(uint32_t secure) const {
       state_->associations.Status(found->second.address, found->second.key_id));
 }
 
-std::vector<Peer> SystemLink::peers() const {
+std::vector<Peer> XNet::peers() const {
   std::lock_guard lock(state_->mutex);
   std::vector<Peer> peers;
   for (const auto& [secure, peer] : state_->peers) {
@@ -1744,8 +1965,8 @@ std::vector<Peer> SystemLink::peers() const {
   return peers;
 }
 
-uint32_t SystemLink::QosListen(const KeyId& id, uint32_t flags,
-                               std::span<const uint8_t> data) {
+uint32_t XNet::QosListen(const KeyId& id, uint32_t flags,
+                         std::span<const uint8_t> data) {
   std::lock_guard lock(state_->mutex);
   if (!state_->keys.contains(id)) {
     return kWsaInvalid;
@@ -1765,30 +1986,68 @@ uint32_t SystemLink::QosListen(const KeyId& id, uint32_t flags,
   return 0;
 }
 
-void SystemLink::QosLookup(
+void XNet::QosLookup(
     uint32_t tag, std::vector<QosTarget> targets,
     std::function<void(size_t target, const QosResult& result)> done) {
   std::lock_guard lock(state_->mutex);
   State::QosLookup lookup;
   Random(lookup.nonce);
   const auto mac = Enet(state_->identity);
+  const auto context = state_->ServiceContext();
+  const auto describe = [](const QosTarget& target) {
+    std::string id;
+    for (uint8_t byte : target.id) {
+      id += fmt::format("{:02x}", byte);
+    }
+    return fmt::format("{} at {}", id, MacText(Enet(target.address)));
+  };
   for (size_t i = 0; i < targets.size(); ++i) {
     const auto& target = targets[i];
     const auto host = Enet(target.address);
     if (host == mac) {
-      done(i, state_->LocalQos(target.id));
+      const auto own = state_->LocalQos(target.id);
+      XELOGD("XNet QoS: {} is this console's, {} bytes", describe(target),
+             own.data.size());
+      done(i, own);
       continue;
     }
-    // Only System Link keys cross the LAN.
+    // Only System Link keys and, while online, online peer keys cross the LAN.
     // Replies name targets in 16 bits.
     const auto& cross_platform = state_->cross_platform;
-    if (!secure::SystemLinkKeyId(target.id, cross_platform.has_value()) ||
-        (cross_platform &&
-         !secure::SubnetPeer(target.address, *cross_platform)) ||
-        host == secure::Mac{} || i > 0xFFFF || !state_->transport->healthy()) {
+    const bool usable =
+        secure::SystemLinkKeyId(target.id, cross_platform.has_value()) ||
+        (secure::OnlineKeyId(target.id) && state_->online);
+    const char* unreachable = nullptr;
+    if (!usable) {
+      unreachable = "its key doesn't cross the LAN";
+    } else if (cross_platform &&
+               !secure::SubnetPeer(target.address, *cross_platform)) {
+      unreachable = "it's off the cross-platform subnet";
+    } else if (host == secure::Mac{}) {
+      unreachable = "its XNADDR has no MAC";
+    } else if (i > 0xFFFF) {
+      unreachable = "replies can't name it";
+    } else if (!state_->transport->healthy()) {
+      unreachable = "the LAN is down";
+    }
+    if (unreachable) {
+      XELOGD("XNet QoS: not probing {}, {}", describe(target), unreachable);
       done(i, {});
       continue;
     }
+    QosResult answer;
+    if (std::ranges::any_of(state_->services, [&](const auto& service) {
+          return service->AnswerQos(context, target, answer);
+        })) {
+      XELOGD("XNet QoS: {} answered without probing, {} bytes{}",
+             describe(target), answer.data.size(),
+             !answer.contacted ? ", unreachable"
+             : answer.disabled ? ", not listening"
+                               : "");
+      done(i, answer);
+      continue;
+    }
+    XELOGD("XNet QoS: probing {}", describe(target));
     lookup.probing.push_back(
         {i, target.address, target.id,
          secure::DeriveRegistration(state_->broadcast_auth, target.id,
@@ -1802,7 +2061,7 @@ void SystemLink::QosLookup(
   state_->transport->Wake();
 }
 
-uint32_t SystemLink::SetSystemLinkPort(uint16_t port) {
+uint32_t XNet::SetSystemLinkPort(uint16_t port) {
   const auto resolved = ResolveSystemLinkPort(port);
   if (!resolved) {
     return kWsaAddressInUse;
@@ -1821,12 +2080,12 @@ uint32_t SystemLink::SetSystemLinkPort(uint16_t port) {
   return 0;
 }
 
-uint16_t SystemLink::system_link_port() const {
+uint16_t XNet::system_link_port() const {
   std::lock_guard lock(state_->mutex);
   return state_->system_link_port;
 }
 
-std::optional<uint16_t> SystemLink::ResolveSystemLinkPort(uint16_t port) {
+std::optional<uint16_t> XNet::ResolveSystemLinkPort(uint16_t port) {
   if (!port) {
     return secure::kSystemLinkPort;
   }
@@ -1836,23 +2095,32 @@ std::optional<uint16_t> SystemLink::ResolveSystemLinkPort(uint16_t port) {
   return port;
 }
 
-bool SystemLink::cross_platform() const {
+bool XNet::cross_platform() const {
   std::lock_guard lock(state_->mutex);
   return state_->cross_platform.has_value();
 }
 
-uint32_t SystemLink::BroadcastVersionStatus(bool reset) {
+uint32_t XNet::BroadcastVersionStatus(bool reset) {
   std::lock_guard lock(state_->mutex);
   return state_->associations.BroadcastVersionStatus(reset);
 }
 
-void SystemLink::CancelQos(uint32_t tag) {
+void XNet::CancelQos(uint32_t tag) {
   std::lock_guard lock(state_->mutex);
   state_->qos_lookups.erase(tag);
 }
 
-std::unique_ptr<SystemLinkPort> SystemLink::Bind(uint16_t port, bool vdp,
-                                                 uint32_t& error) {
+void XNet::AddService(std::shared_ptr<XNetService> service) {
+  std::lock_guard lock(state_->mutex);
+  // The worker stopped with the LAN.
+  if (!state_->transport->healthy()) {
+    service->Stop();
+    return;
+  }
+  state_->services.push_back(std::move(service));
+}
+
+std::unique_ptr<XNetPort> XNet::Bind(uint16_t port, bool vdp, uint32_t& error) {
   std::lock_guard lock(state_->mutex);
   if (!state_->transport->healthy()) {
     error = kWsaNetworkDown;
@@ -1886,7 +2154,7 @@ std::unique_ptr<SystemLinkPort> SystemLink::Bind(uint16_t port, bool vdp,
   return std::make_unique<Port>(state_, std::move(inbox), port, vdp);
 }
 
-std::unique_ptr<SystemLinkStream> SystemLink::CreateStream(uint32_t& error) {
+std::unique_ptr<XNetStream> XNet::CreateStream(uint32_t& error) {
   std::lock_guard lock(state_->mutex);
   if (!state_->transport->healthy()) {
     error = kWsaNetworkDown;
@@ -1895,14 +2163,14 @@ std::unique_ptr<SystemLinkStream> SystemLink::CreateStream(uint32_t& error) {
   return std::make_unique<Stream>(state_, std::make_shared<StreamState>());
 }
 
-void SystemLink::SetFrameReceiver(
+void XNet::SetFrameReceiver(
     std::function<void(std::span<const uint8_t>)> receive) {
   // The old receiver goes once the lock is released.
   std::lock_guard lock(state_->mutex);
   std::swap(state_->frame_receiver, receive);
 }
 
-uint32_t SystemLink::SendFrame(std::span<const uint8_t> frame) {
+uint32_t XNet::SendFrame(std::span<const uint8_t> frame) {
   std::lock_guard lock(state_->mutex);
   if (!state_->transport->healthy()) {
     return kWsaNetworkDown;
@@ -1917,15 +2185,23 @@ uint32_t SystemLink::SendFrame(std::span<const uint8_t> frame) {
   return 0;
 }
 
-void SystemLink::Reset() {
+void XNet::Reset() {
   std::lock_guard lock(state_->mutex);
   state_->associations.Reset();
+  for (const auto& [id, key] : state_->keys) {
+    if (secure::OnlineKeyId(id)) {
+      state_->transport->LeaveSession(id);
+    }
+  }
   state_->keys.clear();
   state_->peers.clear();
   state_->qos_listens.clear();
   state_->FinishQos();
   state_->qos_pairs.clear();
-  state_->qos_outbound.clear();
+  state_->outbound.clear();
+  for (const auto& service : state_->services) {
+    service->Reset();
+  }
   state_->CloseInboxes(kWsaNetworkDown);
   state_->FailStreams(kWsaNetworkDown);
 }

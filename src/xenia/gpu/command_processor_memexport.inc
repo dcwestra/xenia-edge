@@ -35,9 +35,12 @@
 // Records the guest pages any memexport draw wrote so geometry draws consuming
 // that output route to the host-imported buffer. Marking rounds outward. Fences
 // account for all of it, coherency requests only for awaited output
-// (IsMemexportAwaited).
+// (IsMemexportAwaited). in_device_buffer is for output written to the shared
+// memory buffer and copied to the host buffer. The shared memory buffer then
+// has all the export output of a page if the draw wrote the whole page or
+// nothing was exported there before.
 void MarkMemexportPagesWritten(uint32_t base_bytes, uint32_t size_bytes,
-                               bool awaited) {
+                               bool awaited, bool in_device_buffer = false) {
   if (!size_bytes || base_bytes >= SharedMemory::kBufferSize) {
     return;
   }
@@ -49,8 +52,17 @@ void MarkMemexportPagesWritten(uint32_t base_bytes, uint32_t size_bytes,
   }
   uint64_t submission = GetCurrentSubmission();
   for (uint32_t page = first_page; page <= last_page; ++page) {
+    uint64_t& written = memexport_written_pages_[page >> 6];
+    uint64_t& in_device = memexport_device_pages_[page >> 6];
     uint64_t page_bit = uint64_t(1) << (page & 63);
-    memexport_written_pages_[page >> 6] |= page_bit;
+    if (!in_device_buffer) {
+      in_device &= ~page_bit;
+    } else if (!(written & page_bit) ||
+               (base_bytes <= (page << 12) &&
+                base_bytes + size_bytes >= ((page + 1) << 12))) {
+      in_device |= page_bit;
+    }
+    written |= page_bit;
     // Fresh output, whatever the CPU wrote there before.
     memexport_cpu_written_pages_[page >> 6].fetch_and(
         ~page_bit, std::memory_order_relaxed);
@@ -158,10 +170,14 @@ bool IsMemexportRange(uint32_t base_bytes, uint32_t size_bytes) const {
   return false;
 }
 
-bool VertexFetchInMemexportRange(const RegisterFile& regs,
-                                 const Shader& vertex_shader) const {
+// Whether f(address, length) returns true for any vertex fetch range the shader
+// reads. The address is masked to physical as the shader does, as the guest may
+// use a mirror window.
+template <typename F>
+bool AnyVertexFetchRange(const RegisterFile& regs, const Shader& shader,
+                         F&& f) const {
   const Shader::ConstantRegisterMap& constant_map =
-      vertex_shader.constant_register_map();
+      shader.constant_register_map();
   for (uint32_t i = 0; i < xe::countof(constant_map.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits = constant_map.vertex_fetch_bitmap[i];
     uint32_t j;
@@ -172,8 +188,8 @@ bool VertexFetchInMemexportRange(const RegisterFile& regs,
       if (vfetch_constant.type != xenos::FetchConstantType::kVertex) {
         continue;
       }
-      if (IsMemexportRange(vfetch_constant.address << 2,
-                           vfetch_constant.size << 2)) {
+      if (f(xenos::CpuToGpu(vfetch_constant.address << 2),
+            uint32_t(vfetch_constant.size << 2))) {
         return true;
       }
     }
@@ -181,9 +197,23 @@ bool VertexFetchInMemexportRange(const RegisterFile& regs,
   return false;
 }
 
+// Whether either shader fetches vertices from memexport output. Pixel shaders
+// fetch vertices too.
+bool VertexFetchInMemexportRange(const RegisterFile& regs,
+                                 const Shader& vertex_shader,
+                                 const Shader* pixel_shader) const {
+  auto in_memexport_range = [this](uint32_t address, uint32_t length) {
+    return IsMemexportRange(address, length);
+  };
+  return AnyVertexFetchRange(regs, vertex_shader, in_memexport_range) ||
+         (pixel_shader &&
+          AnyVertexFetchRange(regs, *pixel_shader, in_memexport_range));
+}
+
 // Fills memexport_copy_runs_ with the parts of a range on pages memexport
-// wrote, or all of it with whole_range, as other pages may hold GPU output only
-// the device buffer has. False if memexport wrote none of it.
+// wrote that the device buffer doesn't have the export output of, or all of it
+// with whole_range, as other pages may hold GPU output only the device buffer
+// has. False if there is nothing to copy.
 bool GatherMemexportCopyRuns(uint32_t base_bytes, uint32_t size_bytes,
                              bool whole_range) {
   memexport_copy_runs_.clear();
@@ -199,7 +229,9 @@ bool GatherMemexportCopyRuns(uint32_t base_bytes, uint32_t size_bytes,
   uint32_t first_page = std::max(base_bytes >> 12, memexport_written_page_min_);
   uint32_t last_page = std::min((end - 1) >> 12, memexport_written_page_max_);
   for (uint32_t page = first_page; page <= last_page; ++page) {
-    if (!(memexport_written_pages_[page >> 6] & (uint64_t(1) << (page & 63)))) {
+    uint64_t page_bit = uint64_t(1) << (page & 63);
+    if (!(memexport_written_pages_[page >> 6] & page_bit) ||
+        (memexport_device_pages_[page >> 6] & page_bit)) {
       continue;
     }
     uint32_t run_start = std::max(base_bytes, page << 12);
@@ -213,7 +245,7 @@ bool GatherMemexportCopyRuns(uint32_t base_bytes, uint32_t size_bytes,
     }
     memexport_copy_runs_.emplace_back(run_start, run_end - run_start);
   }
-  return true;
+  return !memexport_copy_runs_.empty();
 }
 
 // Pages stay marked until a resolve overwrites them, so once the game reuses
@@ -259,6 +291,8 @@ void ForgetCpuRewrittenMemexportPages(uint32_t base_bytes,
         continue;
       }
       memexport_written_pages_[block] &= ~page_bit;
+      // No longer export output, in the device buffer or anywhere.
+      memexport_device_pages_[block] &= ~page_bit;
       memexport_cpu_written_pages_[block].fetch_and(~page_bit,
                                                     std::memory_order_relaxed);
       ++memexport_pages_forgotten_;
@@ -275,22 +309,18 @@ void HoldSignalsForHostBufferRead() {
   memexport_fence_pending_ = true;
 }
 
-void ForgetCpuRewrittenMemexportPagesInVertexFetch(
-    const RegisterFile& regs, const Shader& vertex_shader) {
-  const Shader::ConstantRegisterMap& constant_map =
-      vertex_shader.constant_register_map();
-  for (uint32_t i = 0; i < xe::countof(constant_map.vertex_fetch_bitmap); ++i) {
-    uint32_t vfetch_bits = constant_map.vertex_fetch_bitmap[i];
-    uint32_t j;
-    while (xe::bit_scan_forward(vfetch_bits, &j)) {
-      vfetch_bits = xe::clear_lowest_bit(vfetch_bits);
-      xenos::xe_gpu_vertex_fetch_t vfetch_constant =
-          regs.GetVertexFetch(i * 32 + j);
-      if (vfetch_constant.type == xenos::FetchConstantType::kVertex) {
-        ForgetCpuRewrittenMemexportPages(vfetch_constant.address << 2,
-                                         vfetch_constant.size << 2);
-      }
-    }
+// For the vertex fetches of both shaders, as pixel shaders fetch vertices too,
+// at the physical addresses the shaders read.
+void ForgetCpuRewrittenMemexportPagesInVertexFetch(const RegisterFile& regs,
+                                                   const Shader& vertex_shader,
+                                                   const Shader* pixel_shader) {
+  auto forget = [this](uint32_t address, uint32_t length) {
+    ForgetCpuRewrittenMemexportPages(address, length);
+    return false;
+  };
+  AnyVertexFetchRange(regs, vertex_shader, forget);
+  if (pixel_shader) {
+    AnyVertexFetchRange(regs, *pixel_shader, forget);
   }
 }
 
@@ -346,6 +376,7 @@ void ResetMemexportPages() {
     pages.store(0, std::memory_order_relaxed);
   }
   memexport_page_submissions_.clear();
+  memexport_device_pages_.fill(0);
   any_memexport_pages_written_ = false;
   memexport_fence_pending_ = false;
   memexport_await_pending_ = false;
@@ -367,6 +398,9 @@ SharedMemory::GlobalWatchHandle memexport_cpu_write_watch_ = nullptr;
 std::vector<uint64_t> memexport_page_submissions_;
 // Marks ForgetCpuRewrittenMemexportPages dropped, for the log_fps report.
 uint64_t memexport_pages_forgotten_ = 0;
+// Of those, the pages the device buffer has all the export output of too.
+// Reading them there takes no copy.
+std::array<uint64_t, kMemexportPageCount / 64> memexport_device_pages_{};
 // Cleared until the first memexport draw, so consumer-side routing is skipped
 // entirely for titles that never memexport.
 bool any_memexport_pages_written_ = false;

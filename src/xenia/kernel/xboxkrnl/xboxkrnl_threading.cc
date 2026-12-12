@@ -904,7 +904,8 @@ dword_result_t NtReleaseMutant_entry(dword_t mutant_handle,
 
   return result;
 }
-DECLARE_XBOXKRNL_EXPORT1(NtReleaseMutant, kThreading, kImplemented);
+DECLARE_XBOXKRNL_EXPORT2(NtReleaseMutant, kThreading, kImplemented,
+                         kHighFrequency);
 
 dword_result_t NtCreateTimer_entry(
     lpdword_t handle_ptr, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes_ptr,
@@ -1827,6 +1828,14 @@ void xeRunPendingDpcs(PPCContext* ctx) {
   kernel_state()->BeginDPCImpersonation(ctx, dpc_scope);
   xeRunDeferredDpcs(ctx);
   kernel_state()->EndDPCImpersonation(ctx, dpc_scope);
+}
+
+void xeDiscardDeferredDpcs(uint32_t thread_id) {
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  deferred_dpc_count -= static_cast<uint32_t>(
+      std::erase_if(deferred_dpcs, [thread_id](const auto& deferred) {
+        return deferred.first == thread_id;
+      }));
 }
 
 dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,

@@ -96,6 +96,9 @@ void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,
     // chiplets l3
     reader_.BeginPrefetchedRead<swcache::PrefetchTag::Level2>(
         COMMAND_PROCESSOR::GetCurrentRingReadCount());
+    // Nothing is executed once the worker is stopping. That cuts a
+    // WAIT_REG_MEM short and the commands after one rely on what it waited
+    // for.
     do {
       if (COMMAND_PROCESSOR::ExecutePacket()) {
         continue;
@@ -105,7 +108,7 @@ void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,
         assert_always();
         break;
       }
-    } while (reader_.read_count());
+    } while (reader_.read_count() && worker_running_);
 
     trace_writer_.WriteIndirectBufferEnd();
     reader_ = old_reader;
@@ -682,8 +685,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
       } break;
       case PM4_SET_BIN_MASK: {
         assert_true(count == 2);
-        uint64_t val_hi = reader_.ReadAndSwap<uint32_t>();
+        // The low dword comes first.
         uint64_t val_lo = reader_.ReadAndSwap<uint32_t>();
+        uint64_t val_hi = reader_.ReadAndSwap<uint32_t>();
         if (COMMAND_PROCESSOR::debug_markers_enabled()) {
           COMMAND_PROCESSOR::InsertDebugMarker("PM4_SET_BIN_MASK: 0x%08X%08X",
                                                uint32_t(val_hi),
@@ -694,8 +698,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
       } break;
       case PM4_SET_BIN_SELECT: {
         assert_true(count == 2);
-        uint64_t val_hi = reader_.ReadAndSwap<uint32_t>();
+        // The low dword comes first.
         uint64_t val_lo = reader_.ReadAndSwap<uint32_t>();
+        uint64_t val_hi = reader_.ReadAndSwap<uint32_t>();
         if (COMMAND_PROCESSOR::debug_markers_enabled()) {
           COMMAND_PROCESSOR::InsertDebugMarker("PM4_SET_BIN_SELECT: 0x%08X%08X",
                                                uint32_t(val_hi),
@@ -1074,25 +1079,23 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
       if (wait >= 0x100) {
         PrepareForWait();
         if (cvars::guest_display_refresh_cap) {
-          // Fixed rate vblank mode - sleep since counter updates at 50/60Hz
-#if XE_PLATFORM_WIN32
-          // Accurate timing: 90% sleep, 10% spin
-          const uint64_t wait_ms = wait / 0x100;
-          const uint64_t sleep_ns =
-              static_cast<uint64_t>(wait_ms * 1000000 * 0.90);
-          xe::threading::NanoSleep(sleep_ns);
-#else
-          xe::threading::Sleep(std::chrono::milliseconds(wait / 0x100));
-#endif
+          int64_t wait_ns = int64_t(wait / 0x100) * 1000000;
+          // The guest may write what is polled once a held-back signal is
+          // performed so the wait is for the submission the signal is held
+          // for. Without one the guest's vblank callback may write what is
+          // polled in the fixed rate vblank mode so it ends the wait early.
+          if (!COMMAND_PROCESSOR::AwaitHeldSignalWithTimeout(
+                  uint64_t(wait_ns))) {
+            xe::threading::NanoWait(wait_reg_mem_event_.get(), wait_ns);
+          }
         }
         // Unlimited vblank mode (guest_display_refresh_cap=false) - spin since
         // counter updates rapidly
         ReturnFromWait();
-
-        if (!worker_running_) {
-          // Short-circuited exit.
-          return false;
-        }
+      }
+      if (!worker_running_) {
+        // Short-circuited exit.
+        return false;
       }
     }
   } while (!matched);
@@ -1259,6 +1262,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE(
 
   // Writeback initiator.
   COMMAND_PROCESSOR::WriteEventInitiator(event_type);
+  if (event_type == xenos::SCREEN_EXT_INIT) {
+    screen_extents_drawn_ = false;
+  }
   if (count == 1) {
     // Just an event flag? Where does this write?
   } else {
@@ -1306,8 +1312,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
     uint32_t writeback_size = register_file_->values[XE_GPU_REG_WRITEBACK_SIZE];
     uint32_t writeback_offset = address - writeback_base;
     // check whether the guest has written writeback base. if they haven't, skip
-    // the offset check
-    if (writeback_base != 0 && writeback_offset < writeback_size) {
+    // the offset check. The 0x7F window maps the first 16 MiB of physical
+    // memory so the offset is also the physical address written.
+    if (writeback_base != 0 && writeback_offset < writeback_size &&
+        writeback_offset < 0x01000000) {
       write_destination =
           memory_->TranslateVirtual(0x7F000000 + writeback_offset);
       // The same memory as this physical address.
@@ -1318,7 +1326,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
   // included.
   COMMAND_PROCESSOR::WriteGuestFence(write_destination, write_physical_address,
                                      data_value);
-  trace_writer_.WriteMemoryWrite(CpuToGpu(address), 4);
+  trace_writer_.WriteMemoryWrite(CpuToGpu(write_physical_address), 4);
   return true;
 }
 
@@ -1339,26 +1347,32 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_EXT(
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
 
-  // Let us hope we can fake this.
-  // This callback tells the driver the xy coordinates affected by a previous
-  // drawcall.
+  // The box, in 8-pixel units, of the primitives drawn since the last
+  // SCREEN_EXT_INIT: min x, max x, min y, max y, min z, max z as little-endian
+  // 16-bit values swapped by the address's endianness. With no draw since INIT
+  // it's the empty box INIT sets. Primitive positions aren't known here so any
+  // draw reports the whole screen. The z range is the empty one either way.
   // https://www.google.com/patents/US20060055701
-  uint16_t extents[] = {
-      byte_swap<unsigned short>(0 >> 3),  // min x
-      byte_swap<unsigned short>(xenos::kTexture2DCubeMaxWidthHeight >>
-                                3),       // max x
-      byte_swap<unsigned short>(0 >> 3),  // min y
-      byte_swap<unsigned short>(xenos::kTexture2DCubeMaxWidthHeight >>
-                                3),  // max y
-      byte_swap<unsigned short>(0),  // min z
-      byte_swap<unsigned short>(1),  // max z
-  };
-  assert_true(endianness == xenos::Endian::k8in16);
+  uint16_t extents[6];
+  if (screen_extents_drawn_) {
+    extents[0] = 0;
+    extents[1] = xenos::kTexture2DCubeMaxWidthHeight >> 3;
+    extents[2] = 0;
+    extents[3] = xenos::kTexture2DCubeMaxWidthHeight >> 3;
+  } else {
+    extents[0] = 0x3FF;
+    extents[1] = 0;
+    extents[2] = 0x3FF;
+    extents[3] = 0;
+  }
+  extents[4] = 0x7FF;
+  extents[5] = 0;
 
-  uint16_t* destination = (uint16_t*)memory_->TranslatePhysical(address);
-
-  for (unsigned i = 0; i < 6; ++i) {
-    destination[i] = extents[i];
+  uint32_t* destination = (uint32_t*)memory_->TranslatePhysical(address);
+  for (uint32_t i = 0; i < 3; ++i) {
+    destination[i] =
+        GpuSwap(uint32_t(extents[i * 2]) | (uint32_t(extents[i * 2 + 1]) << 16),
+                endianness);
   }
 
   trace_writer_.WriteMemoryWrite(CpuToGpu(address), sizeof(extents));
@@ -1541,6 +1555,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3Draw(
         COMMAND_PROCESSOR::PushDebugMarker("%s", opcode_name);
       }
 
+      screen_extents_drawn_ = true;
       draw_succeeded = COMMAND_PROCESSOR::IssueDraw(
           vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
           is_indexed ? &index_buffer_info : nullptr,
@@ -1899,7 +1914,8 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
     uint32_t title_id = kernel_state_->GetExecutableModule()
                             ? kernel_state_->GetExecutableModule()->title_id()
                             : 0;
-    auto file_name = fmt::format("{:08X}_stream.xtr", title_id);
+    auto file_name =
+        fmt::format("{:08X}_stream_{}.xtr", title_id, trace_stream_timestamp_);
     auto path = trace_stream_path_ / file_name;
     trace_writer_.Open(path, title_id);
     InitializeTrace();
@@ -1935,6 +1951,7 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
   const uint32_t writeback_stride =
       read_ptr_update_freq_ * uint32_t(sizeof(uint32_t));
   uint32_t remaining_at_writeback = remaining;
+  // Stops with the worker like ExecuteIndirectBuffer.
   do {
     if (!COMMAND_PROCESSOR::ExecutePacket()) {
       // This probably should be fatal - but we're going to continue anyways.
@@ -1962,7 +1979,7 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
       }
       remaining_at_writeback = remaining;
     }
-  } while (remaining);
+  } while (remaining && worker_running_);
 
   COMMAND_PROCESSOR::OnPrimaryBufferEnd();
 

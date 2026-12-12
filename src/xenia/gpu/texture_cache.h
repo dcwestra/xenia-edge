@@ -18,6 +18,9 @@
 #include <memory>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/hash.h"
@@ -26,7 +29,6 @@
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/texture_util.h"
-#include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 
 namespace xe {
@@ -104,9 +106,20 @@ class TextureCache {
   // overlapping it. resolution_scaled is whether the data went to the scaled
   // resolve address space, or to shared memory, such as resolves done at
   // native resolution when a scale threshold is set. The latter clears the
-  // scaled state of the range.
+  // scaled state of the range. Scaled data keeps pixel_size_log2, the size of
+  // the resolved pixels, for downscaling it.
   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled,
-                           bool resolution_scaled);
+                           bool resolution_scaled, uint32_t pixel_size_log2);
+  // Whether a resolve of the size at `start` fills two or more slices of a 3D
+  // or stacked texture made from scaled resolve data there. That builds a
+  // table, like a color grading one, which only has the console's values if
+  // rendered at 1x. A resolve into one slice is a screen image.
+  bool IsResolveFillingVolumeSlices(uint32_t start_unscaled, uint32_t width,
+                                    uint32_t height) const {
+    auto it = scaled_resolve_volumes_.find(start_unscaled);
+    return it != scaled_resolve_volumes_.end() && width <= it->second.width &&
+           height >= it->second.height * 2;
+  }
   // Records that the shared memory buffer also holds the downscaled output of a
   // scaled resolve, so a CPU write into it can unmark all of it: textures over
   // the rest of it load from the shared memory buffer correctly then.
@@ -138,9 +151,6 @@ class TextureCache {
   }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
-  // Writes the guest memory of every used texture into the trace, if one is
-  // being recorded.
-  void RecordUsedTexturesInTrace(uint32_t used_texture_mask);
   // Returns whether RequestTextures(used_texture_mask) may need to process
   // bindings or reload texture data from guest memory. Used as a cheap
   // pre-check to skip the full RequestTextures call when nothing changed.
@@ -163,6 +173,16 @@ class TextureCache {
         GetValidTextureBinding(fetch_constant_index);
     return binding ? binding->integer_scale_bits : 0;
   }
+  // Whether a texture in the mask, as of the latest RequestTextures call, is
+  // loaded scaled from color resolve data and at least 1.5 times as wide and
+  // as tall as width x height. A draw of that size reading it downsamples it.
+  bool IsActiveScaledColorTextureLargerThan(uint32_t fetch_constant_mask,
+                                            uint32_t width,
+                                            uint32_t height) const;
+  // Textures in the mask, as of the latest RequestTextures call, that are 2D,
+  // loaded scaled from resolve data, and width x height.
+  uint32_t GetActiveScaledTexturesSized(uint32_t fetch_constant_mask,
+                                        uint32_t width, uint32_t height) const;
   bool IsActiveTextureResolutionScaled(uint32_t fetch_constant_index) const {
     const TextureBinding* binding =
         GetValidTextureBinding(fetch_constant_index);
@@ -315,6 +335,18 @@ class TextureCache {
     bool mips_outdated_lockless() const { return mips_outdated_; }
     bool MakeUpToDateAndWatch(const global_unique_lock_type& global_lock);
 
+    // Whether the texels of the outdated base or mips can be compared with the
+    // loaded ones. That takes texels loaded from the guest memory with nothing
+    // the GPU wrote among them.
+    bool IsContentComparable(const global_unique_lock_type& global_lock,
+                             bool is_mips) const;
+    // Returns whether the outdated base or mips need loading. Writes to their
+    // pages that leave the texels as loaded, as in a game keeping other data in
+    // the padding of small mips, need none. Call for each outdated part once
+    // its range is requested from the shared memory. No other range may be
+    // requested between that and the load.
+    bool PrepareContentLoad(bool is_mips, bool comparable);
+
     void WatchCallback(const global_unique_lock_type& global_lock, bool is_mip);
 
     // For LRU caching - updates the last usage frame and moves the texture to
@@ -368,6 +400,28 @@ class TextureCache {
     // Watch handles for the memory ranges.
     SharedMemory::WatchHandle base_watch_handle_ = nullptr;
     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
+
+    // Byte ranges holding the texels, relative to the base or the mip address.
+    // None for a layout that is not compared, tiled 3D or of too many pieces.
+    using ContentRuns = std::vector<std::pair<uint32_t, uint32_t>>;
+    void GetContentRuns(bool is_mips, ContentRuns& runs_out) const;
+    struct ContentState {
+      // Built for the first comparison.
+      ContentRuns runs;
+      bool are_runs_built = false;
+      // Hash of the texels as loaded.
+      uint64_t hash = 0;
+      // Hash of the texels being loaded, becomes the hash once they are
+      // watched.
+      uint64_t hash_pending = 0;
+      // SharedMemory::gpu_write_count when last made up to date.
+      uint64_t gpu_write_count = 0;
+      bool loaded = false;
+      bool is_hash_valid = false;
+      bool is_hash_pending = false;
+    };
+    // For the base and the mips. Used only by the thread loading the textures.
+    ContentState content_[2];
   };
 
   // Rules of data access in load shaders:
@@ -563,7 +617,7 @@ class TextureCache {
   };
 
   explicit TextureCache(const RegisterFile& register_file,
-                        SharedMemory& shared_memory, TraceWriter* trace_writer,
+                        SharedMemory& shared_memory,
                         uint32_t draw_resolution_scale_x,
                         uint32_t draw_resolution_scale_y);
 
@@ -588,6 +642,14 @@ class TextureCache {
   virtual bool IsScaledResolveSupportedForFormat(TextureKey key) const {
     return false;
   }
+  // Whether the implementation can load a texture over scaled resolve data at
+  // 1x from samples of it. Then only the textures the scaled data fits are
+  // loaded scaled: ones with the element size of the pixels of the newest
+  // resolve over them, as the scaled layout is grouped by the resolved pixel
+  // size, and not 3D ones or stacked ones with slices from one resolve, which
+  // hold data indexed by something else than screen position, like a color
+  // grading table.
+  virtual bool CanLoadScaledResolvesAt1x() const { return false; }
   // For formats with less than 4 components, implementations normally should
   // replicate the last component into the non-existent ones, similar to what is
   // done for unused components of operands in shaders by Microsoft's Xbox 360
@@ -721,6 +783,11 @@ class TextureCache {
   virtual void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) {}
 
  private:
+  // The key of the texture, as of the latest RequestTextures call, if it's
+  // loaded scaled from resolve data.
+  const TextureKey* GetActiveScaledResolveTextureKey(
+      uint32_t fetch_constant_index) const;
+
   void UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t subtract);
 
   // Shared memory callback for texture data invalidation.
@@ -733,6 +800,25 @@ class TextureCache {
   // range.
   bool IsRangeScaledResolved(uint32_t start_unscaled, uint32_t length_unscaled);
 
+  struct ScaledResolveRun {
+    uint32_t start_unscaled;
+    uint32_t length_unscaled;
+    uint32_t pixel_size_log2;
+  };
+  // Replaces runs_out with the runs of whole pages within the range that
+  // contain scaled resolve data, split where the resolved pixel size changes.
+  void GetScaledResolveRuns(uint32_t start_unscaled, uint32_t length_unscaled,
+                            std::vector<ScaledResolveRun>& runs_out);
+  // If the newest resolve with scaled data within the range is newer than the
+  // one numbered sequence, or pixel_size_log2 is UINT32_MAX, replaces them with
+  // its sequence number and pixel size log2.
+  void FindNewestScaledResolve(uint32_t start_unscaled,
+                               uint32_t length_unscaled, uint32_t& sequence,
+                               uint32_t& pixel_size_log2);
+  // Whether the pages at both addresses contain scaled data of one resolve.
+  bool AreScaledResolvePagesFromOneResolve(uint32_t address_a,
+                                           uint32_t address_b);
+
   // Whether a scaled resolve texture's mips must be host-generated (the guest
   // did not resolve them into scaled memory itself).
   bool ScaledResolveMipsNeedGeneration(const Texture& texture) {
@@ -743,6 +829,14 @@ class TextureCache {
   }
 
  private:
+  // Calls page_function with each page within the range that contains scaled
+  // resolve data, in ascending order, until it returns false. Returns whether
+  // it did.
+  template <typename PageFunction>
+  bool ForEachScaledResolvePage(uint32_t start_unscaled,
+                                uint32_t length_unscaled,
+                                PageFunction&& page_function);
+
   // Global shared memory invalidation callback for invalidating scaled resolved
   // texture data.
   static void ScaledResolveGlobalWatchCallbackThunk(
@@ -754,10 +848,14 @@ class TextureCache {
   // Clears the scaled marks of the pages, returning whether any was set. Under
   // global_critical_region_.
   bool UnmarkScaledResolvePages(uint32_t page_first, uint32_t page_last);
+  // Whether any page within the range was last written by a resolve at native
+  // resolution.
+  bool IsRangeNativeResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+  // Under global_critical_region_.
+  void UnmarkNativeResolvePages(uint32_t page_first, uint32_t page_last);
 
   const RegisterFile& register_file_;
   SharedMemory& shared_memory_;
-  TraceWriter* trace_writer_;
   uint32_t draw_resolution_scale_x_;
   uint32_t draw_resolution_scale_y_;
   divisors::MagicDiv draw_resolution_scale_x_divisor_;
@@ -773,6 +871,22 @@ class TextureCache {
   // >> 12 for 4 KB pages, >> 5 for uint32_t level 1 bits, >> 6 for uint64_t
   // level 2 bits.
   uint64_t scaled_resolve_pages_l2_[SharedMemory::kBufferSize >> (12 + 5 + 6)];
+  // Bit vector of the 4 KB pages whose newest resolve was done at native
+  // resolution, so only shared memory holds it.
+  std::unique_ptr<uint32_t[]> native_resolve_pages_;
+  // Pixel size log2 and sequence number of the resolve whose scaled data each
+  // page contains.
+  std::unique_ptr<uint8_t[]> scaled_resolve_page_pixel_sizes_log2_;
+  std::unique_ptr<uint32_t[]> scaled_resolve_page_sequences_;
+  uint32_t scaled_resolve_sequence_ = 0;
+  // Largest slice size of the 3D and stacked textures made from scaled resolve
+  // data by base address, for IsResolveFillingVolumeSlices.
+  struct ScaledResolveVolume {
+    uint32_t width = 0;
+    uint32_t height = 0;
+  };
+  std::map<uint32_t, ScaledResolveVolume> scaled_resolve_volumes_;
+  static constexpr size_t kMaxScaledResolveVolumes = 256;
   // First to last page of each scaled resolve also in the shared memory buffer,
   // by first page, so that a CPU write into one unmarks all of it. Under
   // global_critical_region_.
@@ -787,6 +901,8 @@ class TextureCache {
 
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher>
       textures_;
+  // Keys of the textures log_texture_scaling_skips reported.
+  std::unordered_set<TextureKey, TextureKey::Hasher> logged_scaling_skips_;
 
   uint64_t textures_total_host_memory_usage_ = 0;
 

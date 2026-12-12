@@ -68,9 +68,17 @@ class MetalCommandProcessor : public CommandProcessor {
                                  kernel::KernelState* kernel_state);
   ~MetalCommandProcessor();
 
+  void TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                    uint32_t length) override;
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
+  // Shared memory aliases guest memory so completing the queue is enough.
+  bool AwaitGuestMemoryWrites(uint32_t base, uint32_t size) override {
+    AwaitAllQueueOperationsCompletion();
+    return true;
+  }
   void RestoreEdramSnapshot(const void* snapshot) override;
   void InitializeTrace() override;
+  bool DumpEdramSnapshotToFile(const std::filesystem::path& path) override;
   void ClearCaches() override;
   void InvalidateGpuMemory() override;
   void ClearReadbackBuffers() override;
@@ -262,8 +270,10 @@ class MetalCommandProcessor : public CommandProcessor {
 
   // Makes the vertex fetch and memexport ranges the draw touches resident in
   // shared memory.
-  bool RequestDrawSharedMemoryRanges(const Shader& vertex_shader,
-                                     const RegisterFile& regs);
+  bool RequestDrawSharedMemoryRanges(
+      const Shader& vertex_shader,
+      Shader::HostVertexShaderType host_vertex_shader_type,
+      const RegisterFile& regs);
   void ComputeDrawViewportInfo(const RegisterFile& regs,
                                const Shader* pixel_shader,
                                reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -589,14 +599,13 @@ class MetalCommandProcessor : public CommandProcessor {
     uint32_t sample_count;
 
     PipelineKind kind : 2;                          // 2
-    uint32_t alpha_to_mask_enable : 1;              // 3
-    xenos::TessellationMode tessellation_mode : 2;  // 5
+    xenos::TessellationMode tessellation_mode : 2;  // 4
     Shader::HostVertexShaderType host_vertex_shader_type
-        : Shader::kHostVertexShaderTypeBitCount;  // 9
-    uint32_t padding : 23;                        // 32
+        : Shader::kHostVertexShaderTypeBitCount;  // 8
+    uint32_t padding : 24;                        // 32
 
     // Increment when the layout or its meaning changes.
-    static constexpr uint32_t kVersion = 0x20260830;
+    static constexpr uint32_t kVersion = 0x20261202;
 
     // Copied whole, padding included, because the hash covers every byte.
     PipelineDescription() { Reset(); }
@@ -700,10 +709,8 @@ class MetalCommandProcessor : public CommandProcessor {
                           const uint32_t* host_address, uint32_t dword_count,
                           uint64_t hash);
   // Queues the creation of a pipeline loaded from storage for
-  // ReplayStoredPipelines. Returns nullptr with |vertex_shader_out| set, or why
-  // it didn't.
-  const char* QueueStoredPipeline(const PipelineStoredDescription& stored,
-                                  Shader*& vertex_shader_out);
+  // ReplayStoredPipelines. Returns nullptr, or why it didn't.
+  const char* QueueStoredPipeline(const PipelineStoredDescription& stored);
   std::unordered_map<uint64_t, MTL::RenderPipelineState*> async_pipeline_cache_;
 
   // SPIRV-Cross tessellation support.

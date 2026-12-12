@@ -10,6 +10,7 @@
 #ifndef XENIA_GPU_COMMAND_PROCESSOR_H_
 #define XENIA_GPU_COMMAND_PROCESSOR_H_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -140,6 +141,9 @@ class CommandProcessor {
   virtual ~CommandProcessor();
   uint32_t counter() const { return counter_; }
   void increment_counter() { counter_++; }
+  // Call after the guest's vblank interrupt callback has run, as it may have
+  // written what a WAIT_REG_MEM is polling.
+  void WakeWaitRegMem() { wait_reg_mem_event_->Set(); }
 
   Shader* active_vertex_shader() const { return active_vertex_shader_; }
   Shader* active_pixel_shader() const { return active_pixel_shader_; }
@@ -167,8 +171,6 @@ class CommandProcessor {
   virtual void ClearCaches();
   virtual void InvalidateGpuMemory();
   virtual void ClearReadbackBuffers();
-
-  TraceWriter& trace_writer() { return trace_writer_; }
 
   // Whether resolve output reaches guest RAM when the CPU accesses it.
   bool IsReadbackResolveEnabled() const;
@@ -229,6 +231,15 @@ class CommandProcessor {
     return trace_state_ == TraceState::kStreaming;
   }
 
+  // Complete queued accesses before playback overwrites aliased guest RAM.
+  virtual void TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                            uint32_t length) {}
+  // Waits for the GPU work so far and makes the guest memory it wrote in
+  // [base, base + size) visible to the host, on the command processor thread.
+  // Returns false if the work didn't complete.
+  virtual bool AwaitGuestMemoryWrites(uint32_t base, uint32_t size) {
+    return true;
+  }
   virtual void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) = 0;
 
   // Shadowed by backends that route memory export through guest RAM (see
@@ -296,7 +307,7 @@ class CommandProcessor {
     uint32_t scale_x;          // 1 to kMaxDrawResolutionScaleAlongAxis
     uint32_t scale_y;          // 1 to kMaxDrawResolutionScaleAlongAxis
     uint32_t pixel_size_log2;  // 0=8bit, 1=16bit, 2=32bit, 3=64bit
-    uint32_t tile_count;       // Number of 32x32 tiles to process
+    uint32_t chunk_count;      // Number of 1 KB chunks of 1x data to write
     // Byte offset into the source buffer. On D3D12 this is 0 (the offset is
     // baked into the source SRV); on Vulkan it is the real byte offset.
     uint32_t source_offset_bytes;
@@ -304,6 +315,14 @@ class CommandProcessor {
     // (scale/2, scale/2) within each scaled block instead of (0, 0).
     uint32_t half_pixel_offset;
   };
+  // The resolve-downscale shader takes one 1 KB chunk per group, in rows of
+  // 2^15 groups.
+  static void GetResolveDownscaleGroupCounts(uint32_t chunk_count,
+                                             uint32_t& group_count_x_out,
+                                             uint32_t& group_count_y_out) {
+    group_count_x_out = std::min(chunk_count, UINT32_C(1) << 15);
+    group_count_y_out = (chunk_count + ((UINT32_C(1) << 15) - 1)) >> 15;
+  }
 
   void WorkerThreadMain();
   bool HasPendingFunctions() const;
@@ -393,6 +412,12 @@ class CommandProcessor {
   // Waits for a submission held-back signals wait for, ending it first if it is
   // still being recorded.
   virtual void AwaitSubmissionForHeldSignals(uint64_t submission) {}
+  // Waits for an ended submission that held-back signals wait for, for no
+  // longer than the timeout. Returns false if the backend couldn't wait.
+  virtual bool AwaitSubmissionForHeldSignalsWithTimeout(uint64_t submission,
+                                                        uint64_t timeout_ns) {
+    return false;
+  }
 
   // Fences and interrupts, which the guest takes as the GPU being past the
   // commands before them. One is held back until export output ahead of it is
@@ -411,6 +436,10 @@ class CommandProcessor {
   // Performs held-back signals up to the last one writing physical_address,
   // waiting for the GPU so the command processor can read it.
   void AwaitHeldSignalsWriting(uint32_t physical_address);
+  // Waits for the submission of the first held-back signal for no longer than
+  // the timeout and performs the signals whose submission has completed.
+  // Returns false if no signal is held or the backend couldn't wait.
+  bool AwaitHeldSignalWithTimeout(uint64_t timeout_ns);
   // Waits for export output and performs all held-back signals.
   void AwaitHeldSignalsAndMemexport();
   // AwaitSubmissionForHeldSignals, counted for log_fps.
@@ -772,6 +801,8 @@ class CommandProcessor {
   };
   TraceState trace_state_ = TraceState::kDisabled;
   std::filesystem::path trace_stream_path_;
+  // When BeginTracing was called, for the stream file name.
+  std::string trace_stream_timestamp_;
   std::filesystem::path trace_frame_path_;
   // Full path of the frame trace currently being written, so the reference
   // screenshot can be saved beside it when the frame closes.
@@ -819,9 +850,14 @@ class CommandProcessor {
 
   std::unique_ptr<xe::threading::Event> write_ptr_index_event_;
   std::atomic<uint32_t> write_ptr_index_;
+  // Ends a WAIT_REG_MEM's wait between polls early.
+  std::unique_ptr<xe::threading::Event> wait_reg_mem_event_;
 
   uint64_t bin_select_ = 0xFFFFFFFFull;
   uint64_t bin_mask_ = 0xFFFFFFFFull;
+  // Whether a draw has been issued since the last SCREEN_EXT_INIT so a screen
+  // extents report is no longer the empty box INIT sets.
+  bool screen_extents_drawn_ = false;
 
   Shader* active_vertex_shader_ = nullptr;
   Shader* active_pixel_shader_ = nullptr;

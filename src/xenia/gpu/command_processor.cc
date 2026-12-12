@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <fstream>
 
+#include "third_party/fmt/include/fmt/chrono.h"
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/stb/stb_image_write.h"
 #include "xenia/base/clock.h"
@@ -160,14 +162,13 @@ DEFINE_bool(
 
 DEFINE_bool(
     precise_interpolation, true,
-    "Manually interpolate pixel shader inputs with barycentric coordinates to "
-    "exactly match the guest and avoid hardware interpolation precision "
-    "differences. Fixes noise artifacts in games like Perfect Dark and Tenchu "
-    "Z "
-    "that do exact equality comparisons on interpolated values. Requires "
-    "fragment shader barycentric support (VK_KHR_fragment_shader_barycentric "
-    "on "
-    "Vulkan, SV_Barycentrics on Direct3D 12).",
+    "NVIDIA GPUs only. Avoid hardware interpolation precision differences in "
+    "pixel shader inputs. Fixes noise artifacts in games like Perfect Dark and "
+    "Tenchu Z that do exact equality comparisons on interpolated values. "
+    "Interpolates manually with fragment shader barycentrics "
+    "(VK_KHR_fragment_shader_barycentric on Vulkan, SV_Barycentrics on "
+    "Direct3D 12) where supported, otherwise a geometry shader makes values "
+    "that are equal at every vertex exact.",
     "GPU");
 
 namespace xe {
@@ -247,8 +248,10 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       trace_writer_(graphics_system->memory()->physical_membase()),
       worker_running_(true),
       write_ptr_index_event_(xe::threading::Event::CreateAutoResetEvent(false)),
-      write_ptr_index_(0) {
+      write_ptr_index_(0),
+      wait_reg_mem_event_(xe::threading::Event::CreateAutoResetEvent(false)) {
   assert_not_null(write_ptr_index_event_);
+  assert_not_null(wait_reg_mem_event_);
   // Parse and cache ZPD mode once.
   cached_zpd_mode_ = ParseZPDMode();
 }
@@ -297,12 +300,14 @@ void CommandProcessor::Shutdown() {
     return;
   }
 
-  EndTracing();
-
   worker_running_ = false;
   write_ptr_index_event_->Set();
+  wait_reg_mem_event_->Set();
   worker_thread_->Wait(0, 0, 0, nullptr);
   worker_thread_.reset();
+
+  // The worker writes the trace until it exits.
+  EndTracing();
 }
 
 void CommandProcessor::InitializeShaderStorage(
@@ -347,6 +352,16 @@ void CommandProcessor::BeginTracing(const std::filesystem::path& root_path) {
   // Streaming starts on the next primary buffer execute.
   trace_state_ = TraceState::kStreaming;
   trace_stream_path_ = root_path;
+  // The file is named by when streaming starts so it doesn't replace an older
+  // one.
+  std::time_t now = std::time(nullptr);
+  std::tm local_time = {};
+#if XE_PLATFORM_WIN32
+  localtime_s(&local_time, &now);
+#else
+  localtime_r(&now, &local_time);
+#endif
+  trace_stream_timestamp_ = fmt::format("{:%Y-%m-%dT%H-%M-%S}", local_time);
 }
 
 void CommandProcessor::EndTracing() {
@@ -731,18 +746,26 @@ void CommandProcessor::ShutdownContext() {
 }
 
 uint32_t CommandProcessor::GuestReadPtrOffset(int32_t offset) const {
-  return uint32_t(reader_.read_ptr() -
-                  reinterpret_cast<uintptr_t>(memory_->physical_membase()) +
-                  offset);
+  uintptr_t ptr = reader_.read_ptr() + offset;
+  // Reading the last dword wraps the cursor to the beginning of the ring.
+  // Tracing still needs the address of that dword, including for one-word NOPs.
+  if (ptr < reinterpret_cast<uintptr_t>(reader_.buffer())) {
+    ptr += reader_.capacity();
+  }
+  return uint32_t(ptr -
+                  reinterpret_cast<uintptr_t>(memory_->physical_membase()));
 }
 
 void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
+  // Hold the worker until both pointers are back at the start of the new ring.
+  write_ptr_index_ = 0xBAADF00D;
   read_ptr_index_ = 0;
   primary_buffer_ptr_ = ptr;
   primary_buffer_size_ = uint32_t(1) << (size_log2 + 3);
 
   std::memset(kernel_state_->memory()->TranslatePhysical(primary_buffer_ptr_),
               0, primary_buffer_size_);
+  write_ptr_index_ = 0;
 }
 
 void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr,
@@ -905,6 +928,16 @@ void CommandProcessor::AwaitHeldSignalsWriting(uint32_t physical_address) {
   }
 }
 
+bool CommandProcessor::AwaitHeldSignalWithTimeout(uint64_t timeout_ns) {
+  if (held_guest_signals_.empty() ||
+      !AwaitSubmissionForHeldSignalsWithTimeout(
+          held_guest_signals_.front().submission, timeout_ns)) {
+    return false;
+  }
+  PerformHeldSignals(0);
+  return true;
+}
+
 void CommandProcessor::AwaitHeldSignalsAndMemexport() {
   uint64_t submission = TakeMemexportSignalSubmission();
   if (submission) {
@@ -963,12 +996,18 @@ void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
   // Scratch register writeback.
   if (index >= XE_GPU_REG_SCRATCH_REG0 && index <= XE_GPU_REG_SCRATCH_REG7) {
     uint32_t scratch_reg = index - XE_GPU_REG_SCRATCH_REG0;
-    if ((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) {
+    uint32_t scratch_mask = regs.values[XE_GPU_REG_SCRATCH_UMSK];
+    if ((1 << scratch_reg) & scratch_mask) {
       // Enabled - write to address.
       SubmitResolvesForGuestSync();
-      uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
+      // SCRATCH_ADDR is 32-byte aligned, SCRATCH_UMSK bits 16-17 are the
+      // endianness.
+      uint32_t scratch_addr =
+          regs.values[XE_GPU_REG_SCRATCH_ADDR] & ~uint32_t(31);
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
-      xe::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
+      auto endianness = static_cast<xenos::Endian>((scratch_mask >> 16) & 3);
+      xe::store<uint32_t>(memory_->TranslatePhysical(mem_addr),
+                          xenos::GpuSwapInline(value, endianness));
     }
   } else {
     switch (index) {

@@ -728,6 +728,9 @@ class Shader {
     struct Attribute {
       // Fetch instruction with all parameters.
       ParsedVertexFetchInstruction fetch_instr;
+      // Whether the element is fetched with the index a vertex shader starts
+      // with in r0.x - read from r0.x before anything may have written it.
+      bool fetched_with_initial_r0_x = false;
     };
 
     // Index within the vertex binding listing.
@@ -946,6 +949,37 @@ class Shader {
     return memexport_stream_constants_;
   }
 
+  // An instruction that an eA write depends on, or the write itself.
+  struct MemExportAddressStep {
+    // Whether this is an ALU instruction. Otherwise unknown_components of the
+    // register unknown_register receive values that only the shader has. If
+    // unknown_loop_constant is not UINT32_MAX, the register is relative to aL
+    // in every iteration of a loop with that loop constant.
+    bool is_alu = false;
+    uint32_t unknown_register = 0;
+    uint32_t unknown_components = 0b0000;
+    uint32_t unknown_loop_constant = UINT32_MAX;
+    ParsedAluInstruction alu;
+    // Components of the vector operation result to calculate.
+    uint32_t alu_vector_components = 0b0000;
+    // Whether the scalar operation result is to be calculated.
+    bool alu_scalar = false;
+    // For an eA write, the c# register with the stream, UINT32_MAX otherwise.
+    uint32_t stream_constant = UINT32_MAX;
+  };
+  // For a vertex shader that executes the eA writes and what they depend on
+  // once in the stored order, those instructions in that order so the export
+  // indices can be bounded for a draw. Empty if that can't be done.
+  const std::vector<MemExportAddressStep>& memexport_address_steps() const {
+    return memexport_address_steps_;
+  }
+  // Whether the steps follow all four components of the one eA write of the
+  // shader and every invocation writes each eM# of memexport_eM_written after
+  // that write.
+  bool is_memexport_unconditional() const {
+    return is_memexport_unconditional_;
+  }
+
   // Labels that jumps (explicit or from loops) can be done to.
   const std::set<uint32_t>& label_addresses() const { return label_addresses_; }
   // Components of registers 0-15, 4 bits per register, that may be written
@@ -973,6 +1007,36 @@ class Shader {
   bool IsAluScalarResultRoundingSensitive(uint32_t address) const {
     return address < alu_rounding_sensitive_results_.size() &&
            (alu_rounding_sensitive_results_[address] & 0b10);
+  }
+  // Components of the temporary register whose values on entry may reach a
+  // rounding-sensitive use, such as a pixel shader taking the parity of the
+  // PsParamGen position, where it relies on the position being whole.
+  uint32_t GetEntryRoundingSensitiveComponents(uint32_t reg) const {
+    if (reg >= xenos::kMaxShaderTempRegisters) {
+      return 0;
+    }
+    return uint32_t(entry_rounding_sensitive_registers_[reg >> 4] >>
+                    ((reg & 15) * 4)) &
+           0b1111;
+  }
+  // Coordinate axes (bit 0 for X, bit 1 for Y) of the texture fetch at the
+  // address that may only be calculated from the X and Y of the temporary
+  // register on entry, such as the PsParamGen position, and from nothing else
+  // varying between pixels, like interpolants or fetch results. Pixel shaders
+  // only.
+  uint32_t GetTextureFetchAxesFromEntryXY(uint32_t address,
+                                          uint32_t reg) const {
+    if (address >= texture_fetch_coordinate_sources_.size() || reg >= 16) {
+      return 0;
+    }
+    uint64_t sources = texture_fetch_coordinate_sources_[address];
+    uint32_t axes = 0;
+    for (uint32_t i = 0; i < 2; ++i) {
+      if (uint32_t(sources >> (i * 32)) == UINT32_C(1) << reg) {
+        axes |= UINT32_C(1) << i;
+      }
+    }
+    return axes;
   }
 
   // Exclusive upper bound of the indexes of paired control flow instructions
@@ -1092,11 +1156,6 @@ class Shader {
         expected, new_index, std::memory_order_relaxed);
   }
 
-  // Whether a draw has used this vertex shader, or the storage warm-up builds a
-  // pipeline with it.
-  bool is_drawn() const { return is_drawn_; }
-  void set_drawn() { is_drawn_ = true; }
-
   // Dumps the shader's microcode binary and, if analyzed, disassembly, to files
   // in the given directory based on ucode hash. Returns the name of the written
   // file. Can be called at any time, doesn't require the shader to be
@@ -1142,12 +1201,29 @@ class Shader {
   // Per instruction address, bit 0 for the vector and bit 1 for the scalar
   // operation (see IsAluVectorResultRoundingSensitive).
   std::vector<uint8_t> alu_rounding_sensitive_results_;
+  // 4 bits per register (see GetEntryRoundingSensitiveComponents).
+  uint64_t entry_rounding_sensitive_registers_[xenos::kMaxShaderTempRegisters /
+                                               16] = {};
+  // Per instruction address, the values on entry that may reach the X (bits
+  // 0:31) and the Y (bits 32:63) coordinates of a 2D texture fetch there:
+  // bit r for the X or Y of temporary register r < 16, bit 16 + r for its Z or
+  // W, and bits 16:31 for fetch results (see GetTextureFetchAxesFromEntryXY).
+  std::vector<uint64_t> texture_fetch_coordinate_sources_;
   uint32_t cf_pair_index_bound_ = 0;
   uint32_t register_static_address_bound_ = 0;
   uint32_t writes_interpolators_ = 0;
   uint32_t writes_point_size_edge_flag_kill_vertex_ = 0;
   uint32_t writes_color_targets_ = 0b0000;
   bool uses_register_dynamic_addressing_ = false;
+  // During the analysis, whether r0.x may have been written by an instruction
+  // executed before the current one. Unknown with jumps back or calls.
+  bool r0_x_may_be_written_ = false;
+  // The last vfetch_full, whose address vfetch_mini reuses: whether it read
+  // the initial r0.x and isn't predicated, its exec's control flow instruction,
+  // and whether that exec is unconditional.
+  bool vfetch_full_fetched_with_initial_r0_x_ = false;
+  uint32_t vfetch_full_exec_cf_index_ = 0;
+  bool vfetch_full_exec_is_unconditional_ = false;
   bool kills_pixels_ = false;
   bool uses_texture_fetch_instruction_results_ = false;
   bool writes_depth_ = false;
@@ -1162,6 +1238,8 @@ class Shader {
   // multiple predecessor chains exporting to memory).
   uint8_t memexport_eM_potentially_written_before_end_ = 0;
   std::set<uint32_t> memexport_stream_constants_;
+  std::vector<MemExportAddressStep> memexport_address_steps_;
+  bool is_memexport_unconditional_ = false;
   // Set during analysis if the shader contains any cond_call.
   bool uses_subroutine_calls_ = false;
 
@@ -1170,8 +1248,6 @@ class Shader {
 
   std::atomic<uint32_t> ucode_storage_index_{UINT32_MAX};
 
-  bool is_drawn_ = false;
-
  private:
   void GatherExecInformation(
       const ParsedExecInstruction& instr,
@@ -1179,6 +1255,7 @@ class Shader {
       uint32_t& unique_texture_bindings, StringBuffer& ucode_disasm_buffer);
   void GatherVertexFetchInformation(
       const ucode::VertexFetchInstruction& op, uint32_t exec_cf_index,
+      bool exec_is_unconditional,
       ucode::VertexFetchInstruction& previous_vfetch_full,
       StringBuffer& ucode_disasm_buffer);
   void GatherTextureFetchInformation(const ucode::TextureFetchInstruction& op,
@@ -1196,6 +1273,8 @@ class Shader {
   void GatherRegisterWriteInformation(const InstructionResult& result,
                                       uint32_t exec_cf_index);
   void GatherAluRoundingSensitivity();
+  void GatherTextureFetchCoordinateSources();
+  void GatherMemExportAddressSteps();
 };
 
 }  // namespace gpu

@@ -15,6 +15,8 @@
 #include <ctime>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,7 +42,7 @@ class EmulatorWindow;
 class GameListPanel : public wxPanel {
  public:
   // Card grids have no column headers, so the order comes from a picker.
-  enum class SortKey { kLastPlayed, kTitle, kStatus };
+  enum class SortKey { kLastPlayed, kTitle, kStatus, kPlayersOnline };
 
   using LaunchCallback = std::function<void(const std::filesystem::path&)>;
 
@@ -61,6 +63,9 @@ class GameListPanel : public wxPanel {
   // Launches the selected title via the launch callback (if one is wired).
   void ActivateSelected();
   void FocusSearch();
+  // Live sessions over the internet by title ID, none while they aren't
+  // counted.
+  void SetOnline(std::optional<std::map<uint32_t, OnlineCount>> online);
 
  private:
   struct Disc {
@@ -75,6 +80,7 @@ class GameListPanel : public wxPanel {
     std::filesystem::path path;
     std::vector<Disc> discs;
     time_t last_run_time = 0;
+    uint32_t peak_players = 0;
     // Art with the compat badge burned in, at card size. Built on demand.
     wxBitmap card;
     uint32_t achievements_total = 0;
@@ -87,6 +93,12 @@ class GameListPanel : public wxPanel {
 
   // Selected entry, or nullptr if none.
   const Entry* SelectedEntry() const;
+  // Raises the library's peak players of the titles that beat theirs.
+  void RecordPeakPlayers();
+  // None while sessions aren't counted.
+  std::optional<OnlineCount> OnlineFor(uint32_t title_id) const;
+  // The player count on a card, empty for a title nobody plays online.
+  wxString OnlineBadge(uint32_t title_id) const;
 
   // Launches `path` if it exists, else offers to browse for a replacement and
   // drops the stale `path` from the release it belonged to.
@@ -154,6 +166,7 @@ class GameListPanel : public wxPanel {
   LibraryKey selected_key_;
   std::vector<Entry> entries_;
   std::vector<size_t> visible_indices_;
+  std::optional<std::map<uint32_t, OnlineCount>> online_;
   LaunchCallback launch_cb_;
   std::string filter_lower_;
   // The visible row ProcessIconChunk makes the next card for, the row count

@@ -52,6 +52,7 @@
 #include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/xam/indie_game.h"
+#include "xenia/kernel/xam/live_friends.h"
 #include "xenia/kernel/xam/system_manifest.h"
 #include "xenia/kernel/xam/title_image_device.h"
 #include "xenia/kernel/xam/ui/disc_swap_ui.h"
@@ -61,6 +62,7 @@
 #include "xenia/kernel/xam/xdbf/spa_info.h"
 #include "xenia/kernel/xbdm/xbdm_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xconfig.h"
 #include "xenia/kernel/xfile.h"
 #include "xenia/kernel/xthread.h"
@@ -149,7 +151,8 @@ DEFINE_bool(allow_game_relative_writes, false,
 #define APU_OPTIONS "[xaudio2, sdl, nop]"
 #define GPU_OPTIONS "[d3d12, vulkan, null]"
 DEFINE_string(apu, "xaudio2", "Audio system. Use: " APU_OPTIONS, "APU");
-DEFINE_string(gpu, "d3d12", "Graphics system. Use: " GPU_OPTIONS, "GPU");
+DEFINE_string(gpu, "vulkan", "Graphics system. Use: " GPU_OPTIONS, "GPU");
+UPDATE_from_string(gpu, 2026, 11, 30, 1, "d3d12");
 #elif XE_PLATFORM_MAC
 #define APU_OPTIONS "[sdl, nop]"
 #define GPU_OPTIONS "[metal, vulkan, null]"
@@ -218,7 +221,8 @@ Emulator::Emulator(const std::filesystem::path& command_line,
       kernel_state_(),
       main_thread_(),
       title_id_(std::nullopt),
-      game_info_database_() {
+      game_info_database_(),
+      live_friends_(std::make_unique<kernel::xam::LiveFriends>()) {
   if (cvars::priority_class != 0) {
     if (SetProcessPriorityClass(cvars::priority_class)) {
       XELOGI("Higher priority class request: Successful. New priority: {}",
@@ -1726,6 +1730,8 @@ void Emulator::ResetTitle() {
   ++relaunch_requests_;
   std::lock_guard<std::recursive_mutex> launch_lock(launch_mutex_);
   XELOGI("ResetTitle: stopping title and resetting kernel");
+  // Before anything is torn down, so it is the state the title was left in.
+  kernel_state_->guest_scheduler()->ReportStateOnStop();
 
   relaunching_ = true;
   on_title_closing();
@@ -2022,10 +2028,85 @@ static std::string FormatGuestCrashDump(kernel::XThread* thread,
   return crash_msg;
 }
 
-void Emulator::HaltCrashedGuestThread(uint32_t pc, std::string_view fault) {
+#if XE_ARCH_AMD64
+// rip, eflags and the integer registers.
+constexpr int kHostFaultRegisterCount = int(X64Register::kXmm0);
+#elif XE_ARCH_ARM64
+// x0 to x30, sp, pc and pstate.
+constexpr int kHostFaultRegisterCount = int(Arm64Register::kFpsr);
+#endif
+
+// The host code kept from before the faulting instruction and from it on.
+constexpr size_t kHostFaultCodeBefore = 256;
+constexpr size_t kHostFaultCodeAfter = 32;
+
+// The host side of a fault in guest code.
+struct HostFault {
+  HostThreadContext context;
+  // The guest function the fault is in and where in its host code.
+  uint32_t function_address;
+  size_t offset;
+  size_t length;
+  // The host code around the fault, from code_offset into the function.
+  size_t code_offset;
+  size_t code_length;
+  uint8_t code[kHostFaultCodeBefore + kHostFaultCodeAfter];
+};
+
+static HostFault CaptureHostFault(Exception* ex,
+                                  const cpu::GuestFunction* function) {
+  HostFault fault = {};
+  fault.context = *ex->thread_context();
+  if (function) {
+    const uint8_t* code = function->machine_code();
+    fault.function_address = function->address();
+    fault.length = function->machine_code_length();
+    fault.offset = size_t(ex->pc() - reinterpret_cast<uint64_t>(code));
+    if (fault.offset < fault.length) {
+      fault.code_offset = fault.offset >= kHostFaultCodeBefore
+                              ? fault.offset - kHostFaultCodeBefore
+                              : 0;
+      fault.code_length =
+          std::min(fault.length, fault.offset + kHostFaultCodeAfter) -
+          fault.code_offset;
+      std::memcpy(fault.code, code + fault.code_offset, fault.code_length);
+    }
+  }
+  return fault;
+}
+
+static std::string FormatHostFault(const HostFault& fault,
+                                   kernel::XThread* thread) {
+  // The membase turns a host address in the registers into a guest address.
+  std::string text = fmt::format(
+      "Host state at the fault: guest function {:08X}, host code +{:X} of "
+      "{:X}, PPC context {:016X}, membase {:016X}",
+      fault.function_address, fault.offset, fault.length,
+      reinterpret_cast<uint64_t>(thread->thread_state()->context()),
+      reinterpret_cast<uint64_t>(thread->memory()->virtual_membase()));
+  for (int i = 0; i < kHostFaultRegisterCount; ++i) {
+    const auto reg = static_cast<HostRegister>(i);
+    text.append(fmt::format("{}{}={}", i % 4 ? " " : "\n  ",
+                            HostThreadContext::GetRegisterName(reg),
+                            fault.context.GetStringFromValue(reg, true)));
+  }
+  for (size_t i = 0; i < fault.code_length; ++i) {
+    if (!(i % 32)) {
+      text.append(fmt::format("\n  +{:04X}:", fault.code_offset + i));
+    }
+    text.append(fmt::format(" {:02X}", fault.code[i]));
+  }
+  text.append("\n");
+  return text;
+}
+
+void Emulator::HaltCrashedGuestThread(uint32_t pc, std::string_view fault,
+                                      std::string_view host_state) {
   auto* thread = kernel::XThread::GetCurrentThread();
   ReportGuestCrash(
-      FormatGuestCrashDump(thread, fmt::format("0x{:08X}", pc), fault));
+      thread, pc,
+      FormatGuestCrashDump(thread, fmt::format("0x{:08X}", pc), fault),
+      host_state);
   if (thread->fiber()) {
     HaltCrashedFiberThunk();
   }
@@ -2042,6 +2123,7 @@ struct PendingDataFault {
   bool is_store;
   uint32_t address;
   uint64_t host_address;
+  HostFault host;
 };
 static thread_local PendingDataFault pending_data_fault;
 
@@ -2071,7 +2153,8 @@ static thread_local PendingDataFault pending_data_fault;
   fault.emulator->HaltCrashedGuestThread(
       fault.pc,
       fmt::format("Access Violation: {} at 0x{:016X}",
-                  fault.is_store ? "write" : "read", fault.host_address));
+                  fault.is_store ? "write" : "read", fault.host_address),
+      FormatHostFault(fault.host, thread));
 }
 
 bool Emulator::ExceptionCallback(Exception* ex) {
@@ -2195,16 +2278,21 @@ bool Emulator::ExceptionCallback(Exception* ex) {
                           Exception::AccessViolationOperation::kWrite;
     XELOGW("Guest {} at {:08X} faulted at {:08X}, delivering it to the guest",
            is_store ? "store" : "load", pc, uint32_t(fault_offset));
-    pending_data_fault = {this, pc, is_store, uint32_t(fault_offset),
-                          ex->fault_address()};
+    pending_data_fault = {this,
+                          pc,
+                          is_store,
+                          uint32_t(fault_offset),
+                          ex->fault_address(),
+                          CaptureHostFault(ex, guest_function)};
     DivertToThunk(ex, &GuestDataFaultThunk);
     return true;
   }
 
+  uint32_t guest_pc = 0;
   std::string pc;
   if (guest_function) {
-    pc = fmt::format("0x{:08X}",
-                     guest_function->MapMachineCodeToGuestAddress(ex->pc()));
+    guest_pc = guest_function->MapMachineCodeToGuestAddress(ex->pc());
+    pc = fmt::format("0x{:08X}", guest_pc);
   } else {
     pc = fmt::format("unavailable (unmapped host JIT address 0x{:016X})",
                      ex->pc());
@@ -2224,7 +2312,9 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   } else if (ex->code() == Exception::Code::kIllegalInstruction) {
     fault = "Illegal Instruction";
   }
-  ReportGuestCrash(FormatGuestCrashDump(current_thread, pc, fault));
+  ReportGuestCrash(
+      current_thread, guest_pc, FormatGuestCrashDump(current_thread, pc, fault),
+      FormatHostFault(CaptureHostFault(ex, guest_function), current_thread));
 
   // Halt the crashed thread without unwinding the rest of the emulator. A
   // host-routine thread suspends itself. A fiber diverts the resume PC to a
@@ -2241,8 +2331,16 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   return false;
 }
 
-void Emulator::ReportGuestCrash(const std::string& crash_msg) {
-  XELOGE("{}", crash_msg);
+void Emulator::ReportGuestCrash(kernel::XThread* thread, uint32_t pc,
+                                const std::string& crash_msg,
+                                std::string_view host_state) {
+  std::string log_text = crash_msg;
+  log_text.append(host_state);
+  log_text.append(kernel::xboxkrnl::FormatGuestCrashMemory(
+      thread->thread_state()->context(), pc));
+  // A long backtrace would overflow the format buffer XELOGE uses.
+  xe::logging::AppendLogLine(xe::LogLevel::Error, xe::logging::kPrefixCharError,
+                             log_text);
   if (xe::IsUnattended()) {
     ExitUnattended(EXIT_FAILURE, "title crashed");
   }

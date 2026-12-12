@@ -16,6 +16,7 @@
 #include <string>
 #include <utility>
 
+#include "xenia/base/platform.h"
 #include "xenia/ui/imgui_gamepad_dialog.h"
 
 namespace xe {
@@ -55,14 +56,14 @@ class ImGuiDebugDialog : public ImGuiGamepadDialog {
   void ClearGpuCaches();
 
   // Setting change handlers
-  void ApplyBoolSetting(const char* section, const char* cvar_name, bool value,
+  void ApplyBoolSetting(const char* cvar_name, bool value,
                         bool clear_gpu_caches = false);
-  void ApplyInt32Setting(const char* section, const char* cvar_name,
-                         int32_t value, bool clear_gpu_caches = false);
-  void ApplyUint32Setting(const char* section, const char* cvar_name,
-                          uint32_t value, bool clear_gpu_caches = false);
-  void ApplyDoubleSetting(const char* section, const char* cvar_name,
-                          double value, bool clear_gpu_caches = false);
+  void ApplyInt32Setting(const char* cvar_name, int32_t value,
+                         bool clear_gpu_caches = false);
+  void ApplyUint32Setting(const char* cvar_name, uint32_t value,
+                          bool clear_gpu_caches = false);
+  void ApplyDoubleSetting(const char* cvar_name, double value,
+                          bool clear_gpu_caches = false);
 
   void ApplyAnisoOverride(int32_t value);
   void ApplyOQLowerThreshold();
@@ -78,7 +79,9 @@ class ImGuiDebugDialog : public ImGuiGamepadDialog {
   // Common Overrides
   int32_t anisotropic_override_;
   bool gpu_allow_invalid_fetch_constants_;
-  bool gpu_3d_to_2d_texture_;
+#if XE_PLATFORM_MAC
+  bool metal_3d_to_2d_texture_;
+#endif  // XE_PLATFORM_MAC
   bool half_pixel_offset_;
   bool submit_on_primary_buffer_end_;
   int32_t occlusion_query_fake_lower_threshold_;
@@ -88,6 +91,7 @@ class ImGuiDebugDialog : public ImGuiGamepadDialog {
   // Resolution Scaling / Resolve
   bool readback_resolve_;
   bool draw_resolution_scaled_texture_offsets_;
+  bool draw_resolution_scale_learn_downsamples_;
   bool readback_resolve_half_pixel_offset_;
   bool resolve_resolution_scale_fill_half_pixel_offset_;
   // Shader / Driver Workarounds
