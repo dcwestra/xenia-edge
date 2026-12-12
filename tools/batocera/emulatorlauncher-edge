@@ -17,9 +17,24 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
+def take_batocera_launch_name():
+    # Batocera 44 finds the running game by a process named batocera-launch:
+    # batocera-es-swissknife (--emukill, and --shutdown and --reboot, which
+    # close the game with its exit hotkey first) and the Control Center's play
+    # time. This process is named after this file, so it takes that name.
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None)
+        libc.prctl(15, b'batocera-launch', 0, 0, 0)  # PR_SET_NAME
+    except (OSError, AttributeError):
+        pass
+
+
 def launch_batocera_launch():
     # Batocera 44 and later. Batocera's own "xenia-edge" (its upstream build in
     # /usr/bin) is an entry point of batocera_launch; this build takes its place.
+    take_batocera_launch_name()
+
     from batocera_launch.emulator import Emulator
 
     from xenia_edge_emulator import XeniaEdge
