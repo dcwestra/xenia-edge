@@ -141,13 +141,13 @@ Unless noted, every new behavior is controlled by a configuration option (cvar),
 
 ### Linux and Batocera
 
-- **Runs on Batocera 43 and other distributions with an older glibc and C++ runtime.** The `XENIA_PORTABLE_LINUX` build option links the C++ runtime statically, binds the few glibc 2.43-only symbols to older versions and drops the PCRE2 dependency.
-- **Batocera integration** ([`tools/batocera/`](tools/batocera/)). It adds **xenia-edge** as a third Xbox 360 emulator choice in EmulationStation, next to Batocera's Wine-based Xenia builds.
-  - It goes through Batocera's own launcher, so controllers, the hotkey exit, power and video modes all keep working.
+- **Runs on Batocera 43 and 44 and other distributions with an older glibc and C++ runtime.** The `XENIA_PORTABLE_LINUX` build option links the C++ runtime statically, binds the few glibc 2.43-only symbols to older versions and drops the PCRE2 dependency.
+- **Batocera integration** ([`tools/batocera/`](tools/batocera/)). It makes this build the **xenia-edge** Xbox 360 emulator in EmulationStation. On Batocera 43 that's a third choice next to Batocera's Wine-based Xenia builds; on Batocera 44 it takes the place of Batocera's own build of upstream Xenia Edge, under the same name.
+  - It goes through Batocera's own launcher (`batocera-launch` on Batocera 44, configgen on 43), so controllers, the hotkey exit, power and video modes, and on Batocera 44 its HUD, all keep working.
   - Everything is installed under `/userdata`, so it survives Batocera updates, and saves are shared with the Wine builds.
   - **One command installs it** from this fork's releases; see [Installing on Batocera](#installing-on-batocera).
-  - **Advanced game options.** Hold A on a game and choose *Advanced game options*: Xenia Edge gets its own menu (resolution and scaling, anti-aliasing, frame rate limit, MangoHud, render target path, occlusion queries, texture cache limits, and Kinect and avatars, to turn on per game). Options that mean the same as for Batocera's Xenia Canary share its settings.
-- **X11-only GTK builds work.** Batocera's GTK has no Wayland backend, and the window code called a Wayland function on startup.
+  - **Advanced game options.** Hold A on a game and choose *Advanced game options*. The menu is the one Batocera 44 ships for its own Xenia Edge build, with the same option names, so on Batocera 44 its entries set this build: graphics (resolution, resolution scale, widescreen, VSync and frame rate limit, guest refresh rate, anti-aliasing, FSR and CAS sharpness, render target path), controllers (vibration, stick deadzones), texture cache limits, occlusion queries and more. This build adds MangoHud, clear memory page state, and Kinect and avatars, to turn on per game. Batocera 43 gets all of it as one menu. Settings made with earlier releases, under Xenia Canary's option names, still apply until the new option is set.
+- **X11-only GTK builds work.** Batocera 43's GTK has no Wayland backend, and the window code called a Wayland function on startup.
 - **The picture no longer freezes while the game keeps running.** Repaint requests from the GPU thread could race with the UI thread whenever an overlay, such as an achievement pop-up, was on screen, and get lost for good.
 - **Starting in fullscreen hides the menu bar** on Linux.
 - **Reliability fixes:**
@@ -203,18 +203,20 @@ Some games hand the console a key, then decrypt their own data with a different 
 
 ## Installing on Batocera
 
-For Batocera 43 on an x86-64 PC with a Vulkan GPU. On the Batocera machine, as root (log in over SSH, or open a terminal on it), run:
+For Batocera 43 or 44 on an x86-64 PC with a Vulkan GPU. On the Batocera machine, as root (log in over SSH, or open a terminal on it), run:
 
 ```sh
 curl -fsSL https://github.com/dcwestra/xenia-edge/releases/latest/download/install-batocera.sh | sh
 ```
 
-It downloads the latest [release](https://github.com/dcwestra/xenia-edge/releases) and checks that every library the emulator needs is on the system and that it fits Batocera's launcher. Then it adds **xenia-edge** as an Xbox 360 emulator. If a check fails, nothing is changed. Restart EmulationStation afterwards (**Main menu → Quit → Restart EmulationStation**) for it to show up.
+It downloads the latest [release](https://github.com/dcwestra/xenia-edge/releases) and checks that every library the emulator needs is on the system and that it fits Batocera's launcher. Then it makes this build the **xenia-edge** Xbox 360 emulator. If a check fails, nothing is changed. Restart EmulationStation afterwards (**Main menu → Quit → Restart EmulationStation**) for it to show up.
 
-- **Choosing it.** For one game, set *Emulator* to **xenia-edge** in the game's advanced options. For every Xbox 360 game, set it under **Game settings → Per system advanced configuration → Xbox 360**.
+Batocera 44 support is new: games were checked to launch and run on it, but it hasn't been played on yet. Batocera 44 replaced the launcher releases before `edge-linux-2026-12-12` plugged into, so with those, no Xbox 360 emulator starts there; installing this release fixes that.
+
+- **Choosing it.** On Batocera 44, **xenia-edge** is already the Xbox 360 default. Otherwise, for one game, set *Emulator* to **xenia-edge** in the game's advanced options; for every Xbox 360 game, set it under **Game settings → Per system advanced configuration → Xbox 360**.
 - **Kinect games.** In the game's advanced options, set **KINECT** to *Enabled*, and **XBOX AVATARS** too for *Kinect Sports* and *Kinect Adventures!*. Batocera runs games as root, so the udev rule isn't needed. For voice commands, put the firmware file from step 4 of [Setting it up](#setting-it-up) on the machine and set `kinect_audio_firmware_path` to it in `/userdata/system/configs/xenia-edge/xenia-edge.config.toml`.
 - **Updating.** Run the same command again. The binary it replaces is kept as `xenia_edge.previous`.
-- **Options**, after `sh -s --` (for example `... | sh -s -- --check`): `--check` checks everything but changes nothing, `--restart-es` restarts EmulationStation when done, `--release <tag>` installs an older release, and `--uninstall` removes it again, keeping settings, saves and caches.
+- **Options**, after `sh -s --` (for example `... | sh -s -- --check`): `--check` checks everything but changes nothing, `--restart-es` restarts EmulationStation when done, `--release <tag>` installs an older release, and `--uninstall` removes it again, keeping settings, saves and caches (on Batocera 44, its own xenia-edge build comes back).
 - **Where things are.** Settings and patches: `/userdata/system/configs/xenia-edge`. Logs: `/userdata/system/logs/xenia-edge`. Saves: `/userdata/saves/xbox360`, shared with Batocera's own Xenia builds.
 
 ## Building
@@ -248,7 +250,7 @@ Linux needs clang. See [docs/building.md](docs/building.md) for dependencies.
     tools/batocera/deploy.sh <ssh host> [local Xenia storage folder to copy patches/ and config/ from]
     ```
 
-    The script first checks that the binary will load there: glibc 2.40 at most, and a static C++ runtime. Files it would replace are kept as backups.
+    The script first checks that the binary will load there: glibc 2.40 at most, and a static C++ runtime. Files it would replace are kept as backups. With `SCRIPTS_ONLY=1` it installs the launcher and menus but keeps the binary already there.
 
 3. Restart EmulationStation, then choose **xenia-edge** as the emulator for a game or for the whole Xbox 360 system.
 
