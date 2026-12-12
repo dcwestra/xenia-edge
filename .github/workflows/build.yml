@@ -213,6 +213,8 @@ jobs:
   build-macos-arm64:
     name: Build macOS ARM64
     needs: lint
+    # Forks of this repository don't release macOS builds.
+    if: github.repository == 'has207/xenia-edge'
     runs-on: macos-26
     permissions:
       contents: read

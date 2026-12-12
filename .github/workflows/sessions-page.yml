@@ -16,6 +16,8 @@ concurrency:
 jobs:
   deploy:
     name: Deploy
+    # The sessions page is has207/xenia-edge's; a fork's copy of edge has none.
+    if: github.repository == 'has207/xenia-edge'
     runs-on: ubuntu-latest
     permissions:
       contents: read

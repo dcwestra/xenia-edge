@@ -25,12 +25,16 @@ on:
 
 jobs:
   # Reserves the release number up front so the builds can bake it in. Only edge
-  # pushes get one, everything else builds with an empty version.
+  # pushes get one, everything else builds with an empty version. A fork builds
+  # only when started by hand: its releases are made on demand, and pushes and
+  # pull requests to it needn't build every platform.
   version:
     name: Version
     if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.draft == false
+      (github.repository == 'has207/xenia-edge' ||
+       github.event_name == 'workflow_dispatch') &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -80,8 +84,10 @@ jobs:
     needs: version
     # Draft PRs don't need the pipeline. Marking one ready re-triggers it.
     if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.draft == false
+      (github.repository == 'has207/xenia-edge' ||
+       github.event_name == 'workflow_dispatch') &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.draft == false)
     permissions:
       contents: write
       actions: write
