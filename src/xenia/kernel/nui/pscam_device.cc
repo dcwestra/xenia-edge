@@ -113,6 +113,9 @@ void ViewColorFrame(const uint8_t* in,
   const float scale = registered ? 1.0f : kColorScale;
   const float offset_x = registered ? 0.0f : kColorOffsetX;
   const float offset_y = registered ? 0.0f : kColorOffsetY;
+  // A title's window pans the colour picture onto the face it found; a webcam
+  // is already framed for the player, so the whole frame is always delivered.
+  const bool window = false;
   constexpr int kWidth = int(KinectCamera::kColorWidth);
   constexpr int kHeight = int(KinectCamera::kColorHeight);
   // The two pixels either side of where an output column or row comes from,
@@ -153,9 +156,10 @@ void ViewColorFrame(const uint8_t* in,
     }
   };
   std::vector<Tap> columns[2], rows[2];
-  taps(kWidth, settings.window, settings.window_x, offset_x, columns[0],
+  taps(kWidth, window, window ? settings.window_x : 0, offset_x, columns[0],
        columns[1]);
-  taps(kHeight, settings.window, settings.window_y, offset_y, rows[0], rows[1]);
+  taps(kHeight, window, window ? settings.window_y : 0, offset_y, rows[0],
+       rows[1]);
   auto sample = [&](int column_phase, int row_phase, int x, int y) {
     const Tap& column = columns[column_phase][x];
     const Tap& row = rows[row_phase][y];
@@ -171,12 +175,10 @@ void ViewColorFrame(const uint8_t* in,
     for (int x = 0; x < kWidth; ++x) {
       float value;
       if ((x ^ y) & 1) {
-        // Red on even rows, blue on odd ones.
-        value = y & 1 ? sample(0, 1, x, y) * settings.gains[2]
-                      : sample(1, 0, x, y) * settings.gains[0];
+        // Red on even rows, blue on odd ones, at the levels the camera exposed.
+        value = y & 1 ? sample(0, 1, x, y) : sample(1, 0, x, y);
       } else {
-        value = (sample(0, 0, x, y) + sample(1, 1, x, y)) * 0.5f *
-                settings.gains[1];
+        value = (sample(0, 0, x, y) + sample(1, 1, x, y)) * 0.5f;
       }
       out[y * kWidth + x] = uint8_t(std::min(value + 0.5f, 255.0f));
     }
