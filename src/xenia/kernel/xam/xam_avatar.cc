@@ -56,9 +56,12 @@ void WriteGpuData(uint32_t address, const uint8_t* data, size_t size) {
 // words, the batch count at +20; +28 and +48 the textures, 44 bytes each;
 // +32 the GPU data, +36 the vertex buffer, +40 the index buffer, +44 the
 // draw batches, 512 bytes each). The data is in the GPU resource buffer.
+// The other handedness (flip) turns the skeleton as the console's xam does
+// (0x81970830 in xam 17559): each bone's z and the x and y of its rotations
+// negated. Kixenia (github.com/davicarlos/kixenia) reads it the same way.
 void WriteAvatarAssetsResult(uint32_t result, uint32_t result_size,
                              uint32_t gpu, uint32_t gpu_size,
-                             const AvatarAssets& assets) {
+                             const AvatarAssets& assets, bool flip) {
   constexpr uint32_t kSkeletonOffset = 0x40;
   constexpr uint32_t kBonesOffset = 0x100;
   Memory* memory = kernel_state()->memory();
@@ -83,12 +86,14 @@ void WriteAvatarAssetsResult(uint32_t result, uint32_t result_size,
     b[1] = bone.first_child;
     b[2] = bone.next_sibling;
     for (size_t k = 0; k < 3; ++k) {
-      b[4 + k] = float_bits(bone.model_position[k]);
-      b[12 + k] = float_bits(bone.local_position[k]);
+      const float sign = flip && k == 2 ? -1.0f : 1.0f;
+      b[4 + k] = float_bits(sign * bone.model_position[k]);
+      b[12 + k] = float_bits(sign * bone.local_position[k]);
     }
     for (size_t k = 0; k < 4; ++k) {
-      b[8 + k] = float_bits(bone.model_rotation[k]);
-      b[16 + k] = float_bits(bone.local_rotation[k]);
+      const float sign = flip && k < 2 ? -1.0f : 1.0f;
+      b[8 + k] = float_bits(sign * bone.model_rotation[k]);
+      b[16 + k] = float_bits(sign * bone.local_rotation[k]);
       b[20 + k] = float_bits(1.0f);
     }
     b[7] = b[15] = float_bits(1.0f);
@@ -159,14 +164,25 @@ void WriteAvatarAssetsResult(uint32_t result, uint32_t result_size,
 }  // namespace
 
 // Start/End
+namespace {
+// The coordinate mode the title initialized the avatar system with; 1, what
+// titles that draw avatars themselves ask, unless it said otherwise.
+std::atomic<uint32_t> avatar_coordinate_mode{1};
+}  // namespace
+
 dword_result_t XamAvatarInitialize_entry(
-    dword_t coordinate_system,  // 1, 2, 4, etc
-    dword_t unk2,               // 0 or 1
-    dword_t processor_number,   // for thread creation?
-    lpdword_t function_ptrs,    // 20b, 5 pointers
-    lpdword_t unk5,             // data segment ptr
-    dword_t unk6                // flags - 0x00300000, 0x30, etc
+    dword_t version,           // 4 in the titles read so far
+    dword_t coordinate_mode,   // 1 in games, 0 in the Avatar Editor
+    dword_t processor_number,  // for thread creation?
+    lpdword_t function_ptrs,   // 20b, 5 pointers
+    lpdword_t unk5,            // data segment ptr
+    dword_t unk6               // flags - 0x00300000, 0x30, etc
 ) {
+  // xam keeps the mode (0x81A975E0) and hands assets and the skeleton out
+  // in the other handedness when it isn't 1.
+  avatar_coordinate_mode = coordinate_mode;
+  XELOGI("Avatars: initialized as version {}, coordinate mode {}",
+         uint32_t(version), uint32_t(coordinate_mode));
   if (kernel_state()->title_id() == kAvatarEditorID) {
     return X_STATUS_SUCCESS;
   }
@@ -334,7 +350,8 @@ dword_result_t XamAvatarGetAssets_entry(
   const uint32_t component_mask = avatar_component_mask;
   const uint32_t result = result_buffer_ptr.guest_address();
   const uint32_t gpu = gpu_resource_buffer_ptr.guest_address();
-  auto run = [manifest, custom_assets, component_mask, result, gpu](
+  const bool flip = avatar_coordinate_mode != 1;
+  auto run = [manifest, custom_assets, component_mask, result, gpu, flip](
                  uint32_t& extended_error, uint32_t& length) {
     extended_error = X_ERROR_SUCCESS;
     length = 0;
@@ -345,9 +362,12 @@ dword_result_t XamAvatarGetAssets_entry(
     GetAvatarAssetsSizes(component_mask, &result_size, &gpu_size);
     AvatarAssets assets;
     BuildAvatarAssets(manifest, component_mask, &assets, custom_assets);
+    if (flip) {
+      FlipAvatarAssetsHandedness(&assets);
+    }
     XELOGI("Avatars: {} models for components {:08X}", assets.models.size(),
            component_mask);
-    WriteAvatarAssetsResult(result, result_size, gpu, gpu_size, assets);
+    WriteAvatarAssetsResult(result, result_size, gpu, gpu_size, assets, flip);
     return X_ERROR_SUCCESS;
   };
   if (overlapped_ptr) {

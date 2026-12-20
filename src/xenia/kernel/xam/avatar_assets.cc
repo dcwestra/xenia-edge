@@ -1305,6 +1305,35 @@ bool BuildAvatarAssets(std::span<const uint8_t> manifest,
   return !out->models.empty();
 }
 
+void FlipAvatarAssetsHandedness(AvatarAssets* assets) {
+  std::vector<uint32_t> done;
+  for (const AvatarAssetModel& model : assets->models) {
+    for (const auto& batch : model.batches) {
+      auto* words = reinterpret_cast<const xe::be<uint32_t>*>(batch.data());
+      const uint32_t vertex_count = words[122];
+      const uint32_t stride = words[124];
+      const uint32_t vb = words[126];
+      if (stride < 16 ||
+          std::find(done.begin(), done.end(), vb) != done.end() ||
+          size_t(vb) + size_t(vertex_count) * stride >
+              assets->gpu_data.size()) {
+        continue;
+      }
+      done.push_back(vb);
+      for (uint32_t v = 0; v < vertex_count; ++v) {
+        uint8_t* vertex = &assets->gpu_data[vb + size_t(v) * stride];
+        // The position's z (a big-endian float) and the top 10-bit field
+        // of the 11:11:10 normal.
+        vertex[8] ^= 0x80;
+        const uint32_t normal = xe::load_and_swap<uint32_t>(vertex + 12);
+        xe::store_and_swap<uint32_t>(
+            vertex + 12,
+            ((0u - (normal >> 22)) & 0x3FF) << 22 | (normal & 0x3FFFFF));
+      }
+    }
+  }
+}
+
 bool SetAvatarManifestCustomAsset(std::span<uint8_t> manifest,
                                   std::span<const uint8_t> strb,
                                   uint32_t address,

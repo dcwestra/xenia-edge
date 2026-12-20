@@ -127,6 +127,12 @@ bool SetAvatarManifestCustomAsset(std::span<uint8_t> manifest,
 // The guest addresses and sizes of a manifest's custom assets.
 std::vector<std::pair<uint32_t, uint32_t>> GetAvatarManifestCustomAssets(
     std::span<const uint8_t> manifest);
+// Turns built assets to the other handedness, as the console's xam hands
+// them to titles that initialized the avatar system with a coordinate mode
+// other than 1 (the 360's Avatar Editor asks 0): each vertex's z and its
+// normal's z negated. The vertex flip follows Kixenia
+// (github.com/davicarlos/kixenia, src/xenia/kernel/xam/xam_avatar_assets.cc).
+void FlipAvatarAssetsHandedness(AvatarAssets* assets);
 // The result and GPU data sizes that hold any avatar's components in the mask.
 void GetAvatarAssetsSizes(uint32_t component_mask, uint32_t* result_size,
                           uint32_t* gpu_size);
